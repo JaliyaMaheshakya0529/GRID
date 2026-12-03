@@ -43,9 +43,9 @@ impl DeleteTarget {
 }
 
 pub struct Deletion {
-    target: DeleteTarget,
+    targets: Vec<DeleteTarget>,
     recycle: bool,
-    job: Option<Receiver<Result<(), String>>>,
+    job: Option<Receiver<(usize, Option<String>)>>,
     error: Option<String>,
 }
 
@@ -72,7 +72,7 @@ impl Deletion {
 
     fn new(target: DeleteTarget, recycle: bool) -> Self {
         Self {
-            target,
+            targets: vec![target],
             recycle,
             job: None,
             error: None,
@@ -81,6 +81,29 @@ impl Deletion {
 }
 
 impl Grid {
+    pub(super) fn confirm_selected_files(&mut self) {
+        let Some(active) = &self.active else { return };
+        let targets: Vec<_> = active
+            .layout
+            .cards
+            .iter()
+            .filter(|card| card.present && active.selection.contains(&card.id))
+            .map(|card| DeleteTarget::Item {
+                project: active.project.clone(),
+                path: card.path.clone(),
+                folder: false,
+            })
+            .collect();
+        if !targets.is_empty() {
+            self.deletion = Some(Deletion {
+                targets,
+                recycle: true,
+                job: None,
+                error: None,
+            });
+        }
+    }
+
     pub fn delete_dialog(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(mut state) = self.deletion.take() else {
             return;
@@ -88,34 +111,41 @@ impl Grid {
         if let Some(result) = state.job.as_ref().and_then(|job| match job.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err("The Windows operation stopped unexpectedly.".into()))
-            }
+            Err(mpsc::TryRecvError::Disconnected) => Some((
+                0,
+                Some("The Windows operation stopped unexpectedly.".into()),
+            )),
         }) {
             state.job = None;
-            match result {
-                Ok(()) => {
-                    self.finish_delete(&state.target, ctx);
-                    return;
-                }
-                Err(error) => state.error = Some(error),
+            let (completed, error) = result;
+            if completed > 0 {
+                let removed: Vec<_> = state.targets.drain(..completed).collect();
+                self.finish_delete(&removed, ctx);
             }
+            if state.targets.is_empty() {
+                return;
+            }
+            state.error = error;
         }
 
         let busy = state.job.is_some();
-        let kind = state.target.kind();
-        let path = state.target.path();
+        let target = &state.targets[0];
+        let count = state.targets.len();
+        let kind = target.kind();
+        let path = target.path();
         let name = path
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
         let importing = !self.imports.is_empty() || !self.picker_import.is_empty();
         let theme = self.theme;
-        let modal = egui::Modal::new(egui::Id::new("delete-confirmation"))
+        let modal = egui::Modal::new(egui::Id::new("delete-confirmation")).area(egui::Modal::default_area(egui::Id::new("delete-confirmation")).fade_in(false))
             .frame(design::dialog_frame(theme))
             .show(ctx, |ui| {
             ui.set_width(386.0);
-            let title = if state.recycle {
+            let title = if count > 1 {
+                format!("Delete {count} files?")
+            } else if state.recycle {
                 format!("Delete {kind}?")
             } else {
                 format!("Remove {kind} from GRID?")
@@ -126,16 +156,29 @@ impl Grid {
                 .inner_margin(egui::Margin::same(9))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(egui::RichText::new(name.as_ref()).strong());
-                    ui.label(egui::RichText::new(path.display().to_string()).small().color(theme.muted));
+                    if count > 1 {
+                        egui::ScrollArea::vertical().max_height(132.0).show_rows(ui, 20., count, |ui, rows| {
+                            for index in rows {
+                                if let DeleteTarget::Item { path, .. } = &state.targets[index] {
+                                    let path = path.to_string_lossy();
+                                    ui.add_sized([ui.available_width(), 20.], egui::Label::new(path.as_ref()).truncate())
+                                        .on_hover_text(path.as_ref());
+                                }
+                            }
+                        });
+                    } else {
+                        ui.label(egui::RichText::new(name.as_ref()).strong());
+                        ui.label(egui::RichText::new(path.display().to_string()).small().color(theme.muted));
+                    }
                 });
             ui.add_space(4.0);
-            ui.label(match (state.recycle, kind) {
-                (true, "file") => "Windows will move this file to the Recycle Bin.",
-                (true, _) => "Windows will move this folder and everything inside it to the Recycle Bin.",
-                (false, "file") => "The file stays on disk. GRID hides its card and removes its connections.",
-                (false, "folder") => "The folder and its contents stay on disk. GRID hides the folder and removes the cards and connections inside it.",
-                (false, _) => "The project folder stays on disk. You can add it back with Open existing folder.",
+            ui.label(match (state.recycle, kind, count) {
+                (true, "file", 1) => "Windows will move this file to the Recycle Bin.",
+                (true, "file", _) => "Windows will move these files to the Recycle Bin.",
+                (true, _, _) => "Windows will move this folder and everything inside it to the Recycle Bin.",
+                (false, "file", _) => "The file stays on disk. GRID hides its card and removes its connections.",
+                (false, "folder", _) => "The folder and its contents stay on disk. GRID hides the folder and removes the cards and connections inside it.",
+                (false, _, _) => "The project folder stays on disk. You can add it back with Open existing folder.",
             });
             if let Some(error) = &state.error {
                 ui.colored_label(theme.danger, error);
@@ -169,7 +212,7 @@ impl Grid {
         }
         if modal.inner.0 {
             if !state.recycle {
-                match self.remove_from_grid(&state.target, ctx) {
+                match self.remove_from_grid(target, ctx) {
                     Ok(()) => {
                         self.status = format!("Removed {name} from GRID.");
                         return;
@@ -181,10 +224,10 @@ impl Grid {
                     }
                 }
             }
-            let target = state.target.clone();
+            let targets = state.targets.clone();
             let protected: Vec<_> = self.settings.projects.iter()
                 .chain(&self.settings.detached_projects)
-                .filter(|project| !matches!(&target, DeleteTarget::Project(current) if project.id == current.id))
+                .filter(|project| !matches!(target, DeleteTarget::Project(current) if project.id == current.id))
                 .map(|project| project.root.clone())
                 .chain([self.data.clone()])
                 .collect();
@@ -202,7 +245,7 @@ impl Grid {
             let (sender, receiver) = mpsc::channel();
             let repaint = ctx.clone();
             std::thread::spawn(move || {
-                let result = validate(&target, &protected).and_then(|path| recycle(&path, hwnd));
+                let result = recycle_targets(&targets, &protected, hwnd);
                 let _ = sender.send(result);
                 repaint.request_repaint();
             });
@@ -251,6 +294,7 @@ impl Grid {
                 storage::save(&layout_path, &layout)?;
                 active.layout = layout;
                 active.dirty_at = None;
+                active.activity = true;
                 active.refresh_after_removal(path, ctx);
                 self.clear_removed_item_state(&project.root.join(path));
             }
@@ -261,19 +305,30 @@ impl Grid {
     fn clear_removed_item_state(&mut self, removed: &Path) {
         self.wire_gesture.cancel();
         self.center_on = None;
-        self.thumbs.retain(|path, _| !path.starts_with(removed));
-        self.thumbnail_order
-            .retain(|path| !path.starts_with(removed));
-        if self
-            .thumbnail_worker
-            .as_ref()
-            .is_some_and(|(path, _)| path.starts_with(removed))
-        {
-            self.thumbnail_worker = None;
-        }
+        self.thumbnails.invalidate(removed);
     }
 
-    fn finish_delete(&mut self, target: &DeleteTarget, ctx: &egui::Context) {
+    fn finish_delete(&mut self, targets: &[DeleteTarget], ctx: &egui::Context) {
+        if targets.len() > 1 {
+            let paths: Vec<_> = targets.iter().map(DeleteTarget::path).collect();
+            if let Some(active) = &mut self.active {
+                let relative: std::collections::HashSet<_> = paths
+                    .iter()
+                    .filter_map(|path| path.strip_prefix(&active.project.root).ok())
+                    .collect();
+                active
+                    .layout
+                    .remove_matching(|path| relative.contains(path));
+                active.refresh_indexes_after_removal(ctx);
+                active.mark_edited(ctx);
+            }
+            self.wire_gesture.cancel();
+            self.center_on = None;
+            self.thumbnails.invalidate_paths(paths);
+            self.status = format!("Moved {} files to the Recycle Bin.", targets.len());
+            return;
+        }
+        let target = &targets[0];
         let removed = target.path();
         if let DeleteTarget::Project(project) = target {
             self.forget_project_navigation(&project.id);
@@ -302,6 +357,27 @@ impl Grid {
         let name = removed.file_name().unwrap_or_default().to_string_lossy();
         self.status = format!("Moved {name} to the Recycle Bin.");
     }
+}
+
+fn recycle_targets(
+    targets: &[DeleteTarget],
+    protected: &[PathBuf],
+    hwnd: isize,
+) -> (usize, Option<String>) {
+    let paths = targets
+        .iter()
+        .map(|target| validate(target, protected))
+        .collect::<Result<Vec<_>, _>>();
+    let paths = match paths {
+        Ok(paths) => paths,
+        Err(error) => return (0, Some(error)),
+    };
+    for (index, path) in paths.iter().enumerate() {
+        if let Err(error) = recycle(path, hwnd) {
+            return (index, Some(format!("{} — {error}", path.display())));
+        }
+    }
+    (paths.len(), None)
 }
 
 fn validate(target: &DeleteTarget, protected: &[PathBuf]) -> Result<PathBuf, String> {
@@ -383,6 +459,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delete_key_confirms_only_present_selected_files() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let root = dir.path().join("project");
+        fs::create_dir(&root)?;
+        let mut grid = Grid::open(dir.path().join("data"), &ctx, std::time::Instant::now())?;
+        grid.add_project(root.clone(), false, &ctx);
+        let active = grid.active.as_mut().unwrap();
+        for name in ["first.txt", "second.txt", "missing.txt", "unselected.txt"] {
+            active.add_file(name.into(), None);
+        }
+        active.layout.cards[2].present = false;
+        for index in 0..3 {
+            active.select(active.layout.cards[index].id, true);
+        }
+        fs::write(root.join("first.txt"), "first")?;
+        fs::write(root.join("second.txt"), "second")?;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Delete,
+                    physical_key: Some(egui::Key::Delete),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| grid.canvas_edit_shortcuts(ctx),
+        );
+        let state = grid.deletion.take().unwrap();
+        assert!(state.recycle && state.job.is_none());
+        assert_eq!(
+            state
+                .targets
+                .iter()
+                .map(DeleteTarget::path)
+                .collect::<Vec<_>>(),
+            [root.join("first.txt"), root.join("second.txt")]
+        );
+        assert!(state.targets.iter().all(|target| target.path().is_file()));
+        Ok(())
+    }
+
+    #[test]
     fn removes_items_from_grid_across_scans_and_reopens_the_detached_project() -> std::io::Result<()>
     {
         let temp = tempfile::tempdir()?;
@@ -402,14 +523,26 @@ mod tests {
         let wait_for_scan = |grid: &mut Grid| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let active = grid.active.as_mut().unwrap();
-            while active.pending_scan.is_some() {
+            while active.pending_scan.is_some() || active.rescan_at.is_some() {
                 assert!(std::time::Instant::now() < deadline, "Waiting for scan");
                 active.update_files(&ctx);
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         };
         wait_for_scan(&mut grid);
-        assert_eq!(grid.active.as_ref().unwrap().layout.cards.len(), 3);
+        let active = grid.active.as_ref().unwrap();
+        assert_eq!(
+            active
+                .by_path
+                .keys()
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>(),
+            [
+                Path::new("assets/nested/sample.txt"),
+                Path::new("loose.txt"),
+                Path::new("visible.txt")
+            ],
+        );
         for (path, folder) in [("loose.txt", false), ("assets", true)] {
             grid.remove_from_grid(
                 &DeleteTarget::Item {

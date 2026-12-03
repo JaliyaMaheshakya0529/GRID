@@ -28,6 +28,6 @@
   --window-radius: 12px;
   --rail-width: 48px;
   --sidebar-width: 254px;
-  --canvas-radius: 0px;
+  --canvas-radius: 12px;
   --grid-spacing: 23px;
 }

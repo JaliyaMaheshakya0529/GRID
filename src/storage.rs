@@ -4,10 +4,12 @@ use std::{
     fs,
     io::{self, ErrorKind},
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 use walkdir::WalkDir;
 
 pub const FOLDERS: [&str; 5] = ["Images", "3D", "Design", "Archives", "Unsorted"];
+pub const METADATA_TEMP_PREFIX: &str = ".grid-metadata-";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -87,9 +89,13 @@ impl Layout {
     }
 
     pub fn remove_items(&mut self, path: &Path) {
+        self.remove_matching(|candidate| candidate.starts_with(path));
+    }
+
+    pub fn remove_matching(&mut self, matches: impl Fn(&Path) -> bool) {
         let mut removed = HashSet::new();
         self.cards.retain(|card| {
-            if card.path.starts_with(path) {
+            if matches(&card.path) {
                 removed.insert(card.id);
                 false
             } else {
@@ -108,6 +114,8 @@ pub struct Card {
     pub point: [f32; 2],
     #[serde(skip)]
     pub present: bool,
+    #[serde(skip)]
+    pub stamp: Option<FileStamp>,
     #[serde(skip)]
     pub search_text: String,
 }
@@ -163,7 +171,9 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("Missing metadata directory"))?;
     fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(METADATA_TEMP_PREFIX)
+        .tempfile_in(parent)?;
     serde_json::to_writer(&mut temporary, value).map_err(io::Error::other)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|failure| failure.error)?;
@@ -216,53 +226,159 @@ pub fn category(path: &Path) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    length: u64,
+    modified: SystemTime,
+    #[cfg(windows)]
+    created: u64,
+}
+
+impl FileStamp {
+    pub fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        Some(Self {
+            length: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(windows)]
+            created: metadata.creation_time(),
+        })
+    }
+}
+
 pub struct Scan {
     pub files: Vec<PathBuf>,
-    pub folders: Vec<PathBuf>,
     pub errors: usize,
 }
 
 pub fn scan(root: &Path) -> Scan {
-    let mut folders = Vec::new();
-    let mut errors = 0;
-    let mut files = Vec::new();
-    for entry in WalkDir::new(root)
+    let snapshot = scan_scope(root, Path::new(""), &[]);
+    Scan {
+        files: snapshot.files.into_iter().map(|(path, _)| path).collect(),
+        errors: snapshot.unreadable.len(),
+    }
+}
+
+pub struct Snapshot {
+    pub scope: PathBuf,
+    pub files: Vec<(PathBuf, Option<FileStamp>)>,
+    pub folders: Vec<PathBuf>,
+    pub unreadable: Vec<PathBuf>,
+    pub missing: bool,
+}
+
+pub fn ignored(path: &Path, excluded: &[PathBuf]) -> bool {
+    excluded.iter().any(|prefix| path.starts_with(prefix))
+        || path.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            name.eq_ignore_ascii_case(".git")
+                || name.eq_ignore_ascii_case("node_modules")
+                || name.starts_with(".grid-import-")
+                || name.starts_with(METADATA_TEMP_PREFIX)
+        })
+}
+
+pub fn project_exclusions(root: &Path, data: &Path) -> Vec<PathBuf> {
+    let Ok(data) = std::path::absolute(data) else {
+        return Vec::new();
+    };
+    let Ok(root) = std::path::absolute(root) else {
+        return Vec::new();
+    };
+    match data.strip_prefix(root) {
+        Ok(relative) if relative.as_os_str().is_empty() => [
+            "settings.json",
+            "layouts",
+            super::thumbnails::DIRECTORY,
+            "theme.css",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect(),
+        Ok(relative) => vec![relative.to_owned()],
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn scan_scope(root: &Path, scope: &Path, excluded: &[PathBuf]) -> Snapshot {
+    let full_path = root.join(scope);
+    let mut snapshot = Snapshot {
+        scope: scope.to_owned(),
+        files: Vec::new(),
+        folders: Vec::new(),
+        unreadable: Vec::new(),
+        missing: false,
+    };
+    if ignored(scope, excluded) {
+        return snapshot;
+    }
+    match fs::symlink_metadata(&full_path) {
+        Ok(metadata) if metadata.is_file() => {
+            snapshot
+                .files
+                .push((scope.to_owned(), FileStamp::from_metadata(&metadata)));
+            return snapshot;
+        }
+        Ok(metadata) if !metadata.is_dir() => return snapshot,
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            snapshot.missing = true;
+            if scope.as_os_str().is_empty() {
+                snapshot.unreadable.push(scope.to_owned());
+            }
+            return snapshot;
+        }
+        Err(_) => {
+            snapshot.unreadable.push(scope.to_owned());
+            return snapshot;
+        }
+    }
+    if !scope.as_os_str().is_empty() {
+        snapshot.folders.push(scope.to_owned());
+    }
+    for entry in WalkDir::new(&full_path)
         .min_depth(1)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
-            !entry.file_type().is_dir()
-                || !matches!(entry.file_name().to_str(), Some(".git" | "node_modules"))
+            entry
+                .path()
+                .strip_prefix(root)
+                .is_ok_and(|p| !ignored(p, excluded))
         })
     {
         match entry {
-            Ok(entry)
-                if entry.file_type().is_file()
-                    && !entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".grid-import-") =>
-            {
+            Ok(entry) if entry.file_type().is_file() => {
                 if let Ok(path) = entry.path().strip_prefix(root) {
-                    files.push(path.to_owned());
+                    let stamp = entry
+                        .metadata()
+                        .ok()
+                        .as_ref()
+                        .and_then(FileStamp::from_metadata);
+                    snapshot.files.push((path.to_owned(), stamp));
                 }
             }
             Ok(entry) if entry.file_type().is_dir() => {
                 if let Ok(path) = entry.path().strip_prefix(root) {
-                    folders.push(path.to_owned());
+                    snapshot.folders.push(path.to_owned());
                 }
             }
             Ok(_) => {}
-            Err(_) => errors += 1,
+            Err(error) => {
+                let path = error
+                    .path()
+                    .and_then(|path| path.strip_prefix(root).ok())
+                    .unwrap_or(scope);
+                snapshot.unreadable.push(path.to_owned());
+            }
         }
     }
-    files.sort_unstable();
-    folders.sort_unstable();
-    Scan {
-        files,
-        folders,
-        errors,
-    }
+    snapshot
+        .files
+        .sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    snapshot.folders.sort_unstable();
+    snapshot
 }
 
 pub fn import(project: &Project, source: &Path) -> io::Result<PathBuf> {
@@ -486,6 +602,7 @@ mod tests {
             path: "Images/photo.png".into(),
             point: [12.0, 90.0],
             present: true,
+            stamp: None,
             search_text: String::new(),
         });
         layout.wires.push(Wire {

@@ -1,6 +1,7 @@
 use super::{
     Active, Card, DeleteTarget, Deletion, Grid, Path, Theme, design, egui, open_file, pos2, vec2,
 };
+use crate::motion::Motion;
 use std::collections::HashSet;
 
 pub const GUTTER: f32 = 14.0;
@@ -12,44 +13,132 @@ pub fn width(content: egui::Rect) -> f32 {
 impl Grid {
     pub(super) fn details(&mut self, ctx: &egui::Context, content: egui::Rect) {
         let selected = self.active.as_ref().and_then(Active::selected).is_some();
-        if !selected && self.status.is_empty() {
+        let theme = self.theme;
+        let id = egui::Id::new("file-inspector");
+        let now = ctx.input(|i| i.time);
+        let busy = ctx
+            .pointer_hover_pos()
+            .is_some_and(|p| panel_rect(content, 1.).expand(6.).contains(p))
+            || ctx.wants_keyboard_input()
+            || egui::Popup::is_any_open(ctx)
+            || self.deletion.is_some()
+            || self.new_project.is_some()
+            || self.option_search.is_some();
+        let expanded = selected
+            && self.active.as_mut().is_some_and(|a| {
+                if let Some(delay) = a.inspector.update(now, busy) {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
+                }
+                !a.inspector.hidden
+            });
+        let animate = ctx.style().animation_time > 0.;
+        let target = if expanded { 1. } else { 0. };
+        let t = ctx.data_mut(|d| {
+            let motion = d.get_temp_mut_or_default::<Motion>(id.with("motion"));
+            motion.step(now, target, animate)
+        });
+        if t != target {
+            ctx.request_repaint();
+        }
+        if !selected && t == 0. {
+            if !self.status.is_empty() {
+                egui::Area::new(id.with("message"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(pos2(
+                        content.right() - GUTTER - width(content),
+                        content.top() + GUTTER,
+                    ))
+                    .show(ctx, |ui| {
+                        design::floating_frame(theme).show(ui, |ui| {
+                            ui.set_width(width(content) - 26.);
+                            ui.horizontal(|ui| {
+                                if design::chrome_button(
+                                    ui,
+                                    theme,
+                                    design::Icon::Close,
+                                    "Dismiss message",
+                                    false,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.status.clear();
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&self.status).color(theme.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    });
+            }
             return;
         }
-        let theme = self.theme;
-        let width = width(content);
-        egui::Area::new(egui::Id::new("file-inspector"))
+        let panel = panel_rect(content, t);
+        let full = panel_rect(content, 1.);
+        egui::Area::new(id)
             .order(egui::Order::Foreground)
-            .fixed_pos(pos2(
-                content.right() - GUTTER - width,
-                content.top() + GUTTER,
-            ))
+            .fixed_pos(panel.min)
+            .constrain(false)
+            .fade_in(false)
             .show(ctx, |ui| {
-                design::floating_frame(theme).show(ui, |ui| {
-                    ui.set_width(width - 24.0);
-                    if selected {
-                        self.file_details(ui, theme, (content.height() - 96.0).max(110.0));
+                let (shell, hit) = ui.allocate_exact_size(
+                    panel.size(),
+                    if expanded {
+                        egui::Sense::hover()
                     } else {
-                        ui.horizontal(|ui| {
-                            if design::chrome_button(
-                                ui,
-                                theme,
-                                design::Icon::Close,
-                                "Dismiss message",
-                                false,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                self.status.clear();
-                            }
-                            ui.label(egui::RichText::new(&self.status).color(theme.muted));
-                        });
+                        egui::Sense::click()
+                    },
+                );
+                let hot = design::ease(ctx, id.with("hot"), !expanded && hit.hovered());
+                let radius = egui::lerp(18.0..=theme.window_radius, t);
+                let frame = design::floating_frame(theme);
+                ui.painter().add(frame.shadow.as_shape(shell, radius));
+                ui.painter().rect(
+                    shell,
+                    radius,
+                    theme.panel.lerp_to_gamma(theme.card_hover, hot),
+                    frame.stroke,
+                    egui::StrokeKind::Inside,
+                );
+                if !expanded && selected && hit.on_hover_text("Show file details").clicked() {
+                    self.active.as_mut().unwrap().inspector.open();
+                    ctx.request_repaint();
+                }
+                if t < 0.32 {
+                    design::chrome_icon(
+                        ui.painter(),
+                        panel_rect(content, 0.),
+                        design::Icon::File,
+                        theme.text.gamma_multiply(1. - smooth(t / 0.32)),
+                    );
+                }
+                if selected && t > 0.48 {
+                    // Lay out at final width while the shell grows, avoiding text reflow.
+                    let inner = full.shrink(13.);
+                    let mut body = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("body")
+                            .max_rect(inner)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    body.set_clip_rect(inner.intersect(shell.shrink(5.)));
+                    body.multiply_opacity(smooth((t - 0.48) / 0.42));
+                    if !expanded {
+                        body.style_mut().visuals.disabled_alpha = 1.;
+                        body.disable();
                     }
-                });
+                    egui::ScrollArea::vertical()
+                        .id_salt(("details", self.active.as_ref().unwrap().selected))
+                        .max_height(inner.height())
+                        .auto_shrink([false, false])
+                        .show(&mut body, |ui| self.file_details(ui, theme));
+                }
             });
     }
-
-    fn file_details(&mut self, ui: &mut egui::Ui, theme: Theme, max_height: f32) {
+    fn file_details(&mut self, ui: &mut egui::Ui, theme: Theme) {
         let Some(active) = &mut self.active else {
             return;
         };
@@ -75,7 +164,7 @@ impl Grid {
                     ui,
                     theme,
                     design::Icon::Close,
-                    "Close file details",
+                    "Collapse file details",
                     false,
                     true,
                 )
@@ -83,9 +172,8 @@ impl Grid {
             })
             .inner;
         if close {
-            active.selected = None;
-            self.status.clear();
-            return;
+            active.inspector.minimize();
+            ui.ctx().request_repaint();
         }
         if relative
             .parent()
@@ -155,18 +243,12 @@ impl Grid {
         ui.add_space(4.0);
         ui.separator();
         ui.label(design::heading(theme, "Connections", 15.0));
-        let list_height = (max_height - ui.min_rect().height()).max(72.0);
-        let (changed, focus) = egui::ScrollArea::vertical()
-            .id_salt(("inspector-connections", id))
-            .max_height(list_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| connection_rows(ui, theme, active, id))
-            .inner;
+        let (changed, focus) = connection_rows(ui, theme, active, id, &mut self.thumbnails);
         if changed {
-            active.mark_dirty(ui.ctx());
+            active.mark_edited(ui.ctx());
         }
         if let Some(other) = focus {
-            active.selected = Some(other);
+            active.select(other, false);
             self.center_on = Some(other);
             self.list = false;
         }
@@ -182,6 +264,7 @@ fn connection_rows(
     theme: Theme,
     active: &mut Active,
     id: u64,
+    thumbnails: &mut super::Thumbnails,
 ) -> (bool, Option<u64>) {
     let mut found = false;
     let mut changed = false;
@@ -203,6 +286,29 @@ fn connection_rows(
                 .inner_margin(egui::Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let (rect, hit) =
+                            ui.allocate_exact_size(egui::vec2(46., 36.), egui::Sense::click());
+                        if ui.is_rect_visible(rect) {
+                            let texture = card
+                                .present
+                                .then(|| {
+                                    thumbnails.visible(
+                                        active.project.root.join(&card.path),
+                                        super::ThumbnailSize::Compact,
+                                    )
+                                })
+                                .flatten();
+                            if let Some(texture) = texture {
+                                super::preview::paint(ui.painter(), rect, &texture, 1., 0.);
+                                hit.clone()
+                                    .on_hover_ui(|ui| super::preview::peek(ui, &texture));
+                            } else {
+                                design::file_symbol(ui.painter(), rect.center(), 18., theme.muted);
+                            }
+                        }
+                        if hit.clicked() {
+                            focus = Some(other);
+                        }
                         let name_width = (ui.available_width() - 44.0).max(30.0);
                         if ui
                             .add_sized(
@@ -272,6 +378,7 @@ impl Active {
             }
             self.layout.cards.remove(index);
             self.reindex();
+            self.prune_selection();
             for wire in &mut self.layout.wires {
                 if wire.from == replaced {
                     wire.from = id;
@@ -291,7 +398,97 @@ impl Active {
         card.search_text = Card::search_key(relative);
         card.present = true;
         self.reindex();
-        self.mark_dirty(ctx);
+        self.mark_edited(ctx);
         Ok(())
     }
+}
+
+fn panel_rect(content: egui::Rect, t: f32) -> egui::Rect {
+    let full = vec2(
+        width(content),
+        (content.height() - 54. - 2. * GUTTER).max(36.),
+    );
+    let small = vec2(36., 36.);
+    let size = small + (full - small) * vec2(smooth(t / 0.62), t);
+    egui::Rect::from_min_size(content.right_top() + vec2(-GUTTER - size.x, GUTTER), size)
+}
+
+#[test]
+fn morph_stays_anchored_above_zoom_controls() {
+    let r = egui::Rect::from_min_size(pos2(320., 44.), vec2(1100., 720.));
+    let full = panel_rect(r, 1.);
+    let mid = panel_rect(r, 0.5);
+    assert_eq!(full.bottom(), r.bottom() - 54. - GUTTER);
+    assert_eq!(mid.right_top(), full.right_top());
+    assert!(full.contains_rect(mid) && mid.contains_rect(panel_rect(r, 0.)));
+}
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+#[derive(Default)]
+pub(super) struct Visibility {
+    pub hidden: bool,
+    deadline: Option<f64>,
+}
+impl Visibility {
+    pub fn open(&mut self) {
+        self.hidden = false;
+        self.deadline = None;
+    }
+    pub fn minimize(&mut self) {
+        self.hidden = true;
+        self.deadline = None;
+    }
+    pub fn navigate(&mut self, now: f64) {
+        if !self.hidden {
+            self.deadline = Some(now + 0.85);
+        }
+    }
+    fn update(&mut self, now: f64, busy: bool) -> Option<f64> {
+        if busy {
+            self.deadline = None;
+        }
+        let remaining = self.deadline? - now;
+        if remaining > 0. {
+            return Some(remaining);
+        }
+        self.minimize();
+        None
+    }
+}
+
+#[test]
+fn navigation_waits_and_panel_use_cancels() {
+    let mut v = Visibility::default();
+    v.navigate(0.);
+    assert!(v.update(0.5, false).is_some());
+    v.update(0.6, true);
+    v.update(2., false);
+    assert!(!v.hidden);
+    v.navigate(3.);
+    v.navigate(3.7);
+    assert!(v.update(4., false).is_some());
+    v.update(5., false);
+    assert!(v.hidden);
+    v.open();
+    assert!(!v.hidden);
+}
+
+#[test]
+fn reversal_preserves_position_and_settles() {
+    let mut m = Motion::default();
+    for i in 0..10 {
+        m.step(i as f64 / 60., 1., true);
+    }
+    let before = m.position;
+    assert!(before > 0. && before < 1.);
+    assert_eq!(m.step(9. / 60., 0., true), before);
+    for i in 10..60 {
+        m.step(i as f64 / 60., 0., true);
+    }
+    assert_eq!(m.position, 0.);
+    assert_eq!(m.step(1., 1., false), 1.);
 }

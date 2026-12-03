@@ -531,7 +531,7 @@ impl Grid {
                 .show(ctx, |ui| self.project_sidebar_contents(ui));
             self.sidebar_width = Some(panel.response.rect.width());
         } else {
-            let slide = progress * progress * (3.0 - 2.0 * progress);
+            let slide = progress;
             egui::SidePanel::left("projects-slide")
                 .resizable(false)
                 .show_separator_line(false)
@@ -605,10 +605,8 @@ impl Grid {
 
     pub(super) fn refresh_project(&mut self, ctx: &egui::Context) {
         if let Some(active) = &mut self.active {
-            self.thumbs.clear();
-            self.thumbnail_order.clear();
-            self.thumbnail_worker = None;
-            active.start_scan(ctx);
+            self.thumbnails.invalidate(&active.project.root);
+            active.restart_scan(ctx);
         }
     }
 
@@ -807,15 +805,15 @@ mod tests {
             .map(|tick| frame(f64::from(tick) / 60.0, false))
             .last()
             .unwrap();
-        let collapsed = (5..=16)
+        let collapsed = (5..=36)
             .map(|tick| frame(f64::from(tick) / 60.0, false))
             .last()
             .unwrap();
-        let opening = (17..=20)
+        let opening = (37..=40)
             .map(|tick| frame(f64::from(tick) / 60.0, true))
             .last()
             .unwrap();
-        let reopened = (21..=32)
+        let reopened = (41..=72)
             .map(|tick| frame(f64::from(tick) / 60.0, true))
             .last()
             .unwrap();
@@ -861,7 +859,7 @@ mod tests {
         let second = workspace.join("Second");
         std::fs::create_dir_all(&first)?;
         std::fs::create_dir_all(&second)?;
-        let mut grid = Grid::open(data, &ctx, std::time::Instant::now())?;
+        let mut grid = Grid::open(data.clone(), &ctx, std::time::Instant::now())?;
 
         grid.add_project(first.clone(), false, &ctx);
         grid.add_project(second.clone(), false, &ctx);
@@ -869,14 +867,25 @@ mod tests {
 
         grid.navigate_projects(&ctx, Direction::Back);
         assert_eq!(grid.active.as_ref().unwrap().project.root, first);
+        assert_eq!(grid.settings.projects[0].root, second);
+        grid.refresh_project(&ctx);
+        grid.reset_canvas(&ctx);
+        grid.promote_active_project();
+        assert_eq!(grid.settings.projects[0].root, second);
+        grid.active.as_mut().unwrap().mark_edited(&ctx);
+        grid.promote_active_project();
         assert_eq!(grid.settings.projects[0].root, first);
         grid.navigate_projects(&ctx, Direction::Forward);
         assert_eq!(grid.active.as_ref().unwrap().project.root, second);
+        assert_eq!(grid.settings.projects[0].root, first);
         grid.navigate_projects(&ctx, Direction::Back);
         grid.navigate_projects(&ctx, Direction::Back);
         assert!(grid.active.is_none());
         grid.add_project(second, false, &ctx);
         assert!(grid.forward_projects.is_empty());
+        drop(grid);
+        let grid = Grid::open(data, &ctx, std::time::Instant::now())?;
+        assert_eq!(grid.settings.projects[0].root, first);
         Ok(())
     }
 }

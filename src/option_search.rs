@@ -50,6 +50,7 @@ impl Grid {
         let theme = self.theme;
         let mut chosen = None;
         let modal = egui::Modal::new(egui::Id::new("option-search"))
+            .area(egui::Modal::default_area(egui::Id::new("option-search")).fade_in(false))
             .frame(design::dialog_frame(theme))
             .show(ctx, |ui| {
                 ui.set_width(440.0);
@@ -151,6 +152,7 @@ impl Grid {
                         .join(format!("{}.json", active.project.id));
                     match storage::save(&path, &layout) {
                         Ok(()) => {
+                            active.activity |= !active.layout.hidden_paths.is_empty();
                             active.layout = layout;
                             active.dirty_at = None;
                             active.restart_scan(ctx);

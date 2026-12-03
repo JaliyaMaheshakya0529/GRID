@@ -75,20 +75,35 @@ pub fn remember_field(response: &egui::Response) {
 }
 
 impl Grid {
+    fn selection_query(&self) -> Option<String> {
+        if self.list {
+            (!self.folder_view).then(|| self.file_query.to_lowercase())
+        } else {
+            Some(String::new())
+        }
+    }
+
     pub(super) fn edit_menu(&mut self, ui: &mut egui::Ui, target: Option<egui::Id>) {
         for (command, label, shortcut) in COMMANDS {
             let enabled = target.is_some()
                 || match command {
-                    Command::SelectAll => self
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| !active.layout.cards.is_empty()),
+                    Command::SelectAll => self.selection_query().is_some_and(|query| {
+                        self.active.as_ref().is_some_and(|active| {
+                            active.layout.cards.iter().any(|card| {
+                                card.present
+                                    && super::storage::matches_search(&card.search_text, &query)
+                            })
+                        })
+                    }),
                     Command::DeselectAll => self
                         .active
                         .as_ref()
-                        .is_some_and(|active| active.selected.is_some() || active.all_selected),
+                        .is_some_and(|active| !active.selection.is_empty()),
                     Command::Copy => self.active.as_ref().is_some_and(|active| {
-                        active.all_selected || active.selected().is_some_and(|card| card.present)
+                        active
+                            .selection
+                            .iter()
+                            .any(|id| active.layout.cards[active.by_id[id]].present)
                     }),
                     Command::Paste => self.active.is_some(),
                     _ => false,
@@ -131,15 +146,15 @@ impl Grid {
         } else {
             match command {
                 Command::SelectAll => {
-                    if let Some(active) = &mut self.active {
-                        active.selected = None;
-                        active.all_selected = !active.layout.cards.is_empty();
+                    if let Some(query) = self.selection_query()
+                        && let Some(active) = &mut self.active
+                    {
+                        active.select_all(&query);
                     }
                 }
                 Command::DeselectAll => {
                     if let Some(active) = &mut self.active {
-                        active.selected = None;
-                        active.all_selected = false;
+                        active.clear_selection();
                     }
                 }
                 Command::Copy => {
@@ -148,10 +163,7 @@ impl Grid {
                         .layout
                         .cards
                         .iter()
-                        .filter(|card| {
-                            card.present
-                                && (active.all_selected || active.selected == Some(card.id))
-                        })
+                        .filter(|card| card.present && active.selection.contains(&card.id))
                         .map(|card| active.project.root.join(&card.path))
                         .collect();
                     if !paths.is_empty() {
@@ -198,6 +210,10 @@ impl Grid {
         {
             return;
         }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+            self.confirm_selected_files();
+            return;
+        }
         let command = ctx.input_mut(|input| {
             if input.consume_key(egui::Modifiers::CTRL, egui::Key::A) {
                 Some(Command::SelectAll)
@@ -229,6 +245,88 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_selection_uses_present_matching_cards_and_toggles_individual_items()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root)?;
+        let mut grid = Grid::open(dir.path().join("data"), &ctx, std::time::Instant::now())?;
+        grid.add_project(root, false, &ctx);
+        let active = grid.active.as_mut().unwrap();
+        active.add_file("a.png".into(), None);
+        active.add_file("b.png".into(), None);
+        active.add_file("c.txt".into(), None);
+        active.add_file("d.png".into(), None);
+        active.layout.cards[3].present = false;
+        let ids: Vec<_> = active.layout.cards.iter().map(|card| card.id).collect();
+        grid.list = true;
+        grid.file_query = "PNG".into();
+
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: ctrl,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: Some(egui::Key::A),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl,
+                }],
+                ..Default::default()
+            },
+            |ctx| grid.canvas_edit_shortcuts(ctx),
+        );
+        assert_eq!(
+            grid.active.as_ref().unwrap().selection,
+            [ids[0], ids[1]].into()
+        );
+
+        let input = |events, modifiers| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400., 220.),
+            )),
+            events,
+            modifiers,
+            ..Default::default()
+        };
+        let mut frame = |events, modifiers| {
+            let _ = ctx.run(input(events, modifiers), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| grid.results(ui, false));
+            });
+        };
+        let pos = egui::pos2(25., 26.);
+        frame(vec![egui::Event::PointerMoved(pos)], ctrl);
+        for pressed in [true, false] {
+            frame(
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: ctrl,
+                }],
+                ctrl,
+            );
+        }
+        assert_eq!(grid.active.as_ref().unwrap().selection, [ids[1]].into());
+        grid.run_edit(&ctx, Command::DeselectAll, None);
+        assert!(grid.active.as_ref().unwrap().selection.is_empty());
+        grid.list = false;
+        grid.run_edit(&ctx, Command::SelectAll, None);
+        assert_eq!(
+            grid.active.as_ref().unwrap().selection,
+            [ids[0], ids[1], ids[2]].into()
+        );
+        Ok(())
+    }
 
     #[test]
     fn menu_selection_and_paste_target_the_shared_text_field() {

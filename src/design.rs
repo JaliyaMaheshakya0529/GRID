@@ -583,6 +583,63 @@ pub fn file_symbol(painter: &egui::Painter, center: egui::Pos2, size: f32, color
     painter.line_segment([p(-0.16, 0.18), p(0.08, 0.18)], stroke);
 }
 
+pub fn empty_canvas(
+    ui: &mut egui::Ui,
+    theme: Theme,
+    canvas: Rect,
+    scanning: bool,
+    idle: bool,
+) -> bool {
+    if scanning {
+        center_message(
+            theme,
+            ui.painter(),
+            canvas,
+            "Reading project files",
+            "Files will appear here as the project loads.",
+        );
+        return false;
+    }
+
+    let center = canvas.center();
+    let panel = Rect::from_center_size(center, vec2((canvas.width() - 24.).clamp(0., 342.), 210.));
+    let icon = Rect::from_center_size(center - vec2(0., 64.), vec2(44., 44.));
+    let painter = ui.painter();
+    painter.rect(
+        panel,
+        16.,
+        theme.panel,
+        Stroke::new(1.0_f32, theme.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_filled(icon, 12., theme.card_hover);
+    chrome_icon(
+        painter,
+        Rect::from_center_size(icon.center(), vec2(24., 24.)),
+        Icon::NewFolder,
+        theme.accent,
+    );
+    painter.text(
+        center - vec2(0., 21.),
+        egui::Align2::CENTER_CENTER,
+        "Add your first files",
+        display_font(21.),
+        theme.text,
+    );
+    painter.text(
+        center + vec2(0., 8.),
+        egui::Align2::CENTER_CENTER,
+        "Drop files anywhere on the canvas.",
+        display_font(13.),
+        theme.muted,
+    );
+    let button = Rect::from_center_size(center + vec2(0., 56.), vec2(132., 36.));
+    ui.put(button, |ui: &mut egui::Ui| {
+        ui.add_enabled(idle, primary(theme, "Import files").min_size(button.size()))
+    })
+    .clicked()
+}
+
 pub fn center_message(
     theme: Theme,
     painter: &egui::Painter,
@@ -644,10 +701,4 @@ pub fn danger(theme: Theme, text: &str) -> egui::Button<'_> {
         .min_size(vec2(0.0, 34.0))
 }
 
-pub fn ease(ctx: &egui::Context, id: egui::Id, active: bool) -> f32 {
-    let time = ctx.style().animation_time;
-    if time == 0.0 {
-        return if active { 1.0 } else { 0.0 };
-    }
-    ctx.animate_bool_with_time(id, active, time)
-}
+pub use crate::motion::ease;
