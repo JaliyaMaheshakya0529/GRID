@@ -152,7 +152,19 @@ impl Grid {
         let close = ui
             .horizontal(|ui| {
                 let (icon, _) = ui.allocate_exact_size(vec2(24.0, 30.0), egui::Sense::hover());
-                design::chrome_icon(ui.painter(), icon, design::Icon::File, theme.accent);
+                if let Some(texture) = self
+                    .app_accents
+                    .icon(ui.ctx(), &super::storage::extension(&path))
+                {
+                    ui.painter().image(
+                        texture.id(),
+                        egui::Rect::from_center_size(icon.center(), vec2(22., 22.)),
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    design::chrome_icon(ui.painter(), icon, design::Icon::File, theme.accent);
+                }
                 ui.add_sized(
                     [(ui.available_width() - 42.0).max(30.0), 30.0],
                     egui::Label::new(design::heading(theme, card.name(), 16.0))
@@ -207,10 +219,7 @@ impl Grid {
                 )
                 .clicked()
                 {
-                    if let Err(error) = std::process::Command::new("explorer.exe")
-                        .arg(format!("/select,{}", path.display()))
-                        .spawn()
-                    {
+                    if let Err(error) = reveal_file(&path) {
                         self.status = error.to_string();
                     }
                 }
@@ -224,7 +233,7 @@ impl Grid {
                     }
                 }
             }
-            ui.menu_button("File actions", |ui| {
+            ui.menu_button("•••", |ui| {
                 if let Some(action) =
                     Deletion::menu(ui, theme, "file", present, || DeleteTarget::Item {
                         project: active.project.clone(),
@@ -234,7 +243,9 @@ impl Grid {
                 {
                     self.deletion = Some(action);
                 }
-            });
+            })
+            .response
+            .on_hover_text("File actions");
             if self.list && ui.button("Show on canvas").clicked() {
                 self.center_on = Some(id);
                 self.list = false;
@@ -263,6 +274,24 @@ impl Grid {
             ui.separator();
             ui.label(egui::RichText::new(&self.status).small().color(theme.muted));
         }
+    }
+}
+
+fn reveal_file(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
+        core::PCWSTR,
+    };
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let item = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        if item.is_null() {
+            return Err(format!("Could not locate {} in Explorer", path.display()));
+        }
+        let result = SHOpenFolderAndSelectItems(item, None, 0);
+        ILFree(Some(item));
+        result.map_err(|error| error.to_string())
     }
 }
 

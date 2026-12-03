@@ -455,6 +455,9 @@ fn text_image(text: &str, scale: f32, lines: u32) -> DynamicImage {
 }
 
 fn format_page(extension: &str) -> DynamicImage {
+    if let Some(icon) = crate::app_accent::associated_icon(extension) {
+        return DynamicImage::ImageRgba8(icon);
+    }
     use ab_glyph::{Font, FontRef, point};
     let (label, accent) = match extension {
         "blend" => ("BLEND", [250, 177, 115]),
@@ -614,7 +617,7 @@ pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
     }
 }
 
-fn source_text(path: &Path, extension: &str) -> bool {
+pub(super) fn source_text(path: &Path, extension: &str) -> bool {
     matches!(
         extension,
         "txt"

@@ -5,6 +5,85 @@ pub struct WireGesture {
     drag: Option<Drag>,
 }
 
+#[derive(Default)]
+pub struct Cutter {
+    last: Option<Pos2>,
+}
+
+impl Cutter {
+    pub fn update(
+        &mut self,
+        events: &[Event],
+        allowed: impl Fn(Pos2) -> bool,
+    ) -> (bool, Vec<[Pos2; 2]>) {
+        let mut strokes = Vec::new();
+        let mut used = self.last.is_some();
+        for event in events {
+            match *event {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers,
+                } if modifiers.ctrl && allowed(pos) => {
+                    self.last = Some(pos);
+                    used = true;
+                }
+                Event::PointerMoved(pos)
+                | Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: false,
+                    ..
+                } => {
+                    if let Some(last) = self.last {
+                        if last != pos && allowed(last) && allowed(pos) {
+                            strokes.push([last, pos]);
+                        }
+                        self.last = matches!(event, Event::PointerMoved(_)).then_some(pos);
+                    }
+                }
+                Event::PointerGone
+                | Event::WindowFocused(false)
+                | Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => self.last = None,
+                _ => {}
+            }
+        }
+        (used, strokes)
+    }
+}
+
+pub fn crosses(points: [Pos2; 4], strokes: &[[Pos2; 2]]) -> bool {
+    if strokes.is_empty() {
+        return false;
+    }
+    let curve = egui::epaint::CubicBezierShape::from_points_stroke(
+        points,
+        false,
+        egui::Color32::TRANSPARENT,
+        egui::Stroke::NONE,
+    );
+    let segments = curve.flatten(Some(0.75));
+    strokes.iter().any(|&[a, b]| {
+        segments.windows(2).any(|pair| {
+            let c = pair[0];
+            let d = pair[1];
+            let cross = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
+            let denominator = cross(b - a, d - c);
+            if denominator.abs() < f32::EPSILON {
+                return false;
+            }
+            let t = cross(c - a, d - c) / denominator;
+            let u = cross(c - a, b - a) / denominator;
+            (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)
+        })
+    })
+}
+
 struct Drag {
     start: Pos2,
     cursor: Pos2,
@@ -197,6 +276,35 @@ mod tests {
             ),
             (false, None)
         );
+    }
+
+    #[test]
+    fn cutter_tracks_fast_sweeps_and_stops_on_release() {
+        let mut cutter = Cutter::default();
+        let start = pos2(50., 0.);
+        let end = pos2(50., 100.);
+        let events = [
+            Event::PointerButton {
+                pos: start,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::CTRL,
+            },
+            button(end, false, false),
+            Event::PointerMoved(pos2(150., 100.)),
+        ];
+        let (used, strokes) = cutter.update(&events, |_| true);
+        assert!(used);
+        assert_eq!(strokes, vec![[start, end]]);
+        let line = [
+            pos2(0., 50.),
+            pos2(25., 50.),
+            pos2(75., 50.),
+            pos2(100., 50.),
+        ];
+        assert!(crosses(line, &strokes));
+        assert!(!crosses(line, &[[pos2(101., 0.), pos2(101., 100.)]]));
+        assert!(!cutter.update(&[], |_| true).0);
     }
 
     #[test]

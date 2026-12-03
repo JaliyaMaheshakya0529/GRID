@@ -43,9 +43,9 @@ impl Size {
 
     fn filename(self) -> &'static str {
         match self {
-            Self::Compact => "small-v6.thumb",
-            Self::Detailed => "large-v6.thumb",
-            Self::Preview => "preview-v6.thumb",
+            Self::Compact => "small-v7.thumb",
+            Self::Detailed => "large-v7.thumb",
+            Self::Preview => "preview-v7.thumb",
         }
     }
 }

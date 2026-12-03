@@ -16,6 +16,7 @@ use windows::{
 
 pub(super) struct AppAccents {
     colors: HashMap<String, Color32>,
+    icons: HashMap<String, Option<super::egui::TextureHandle>>,
     refresh_at: Instant,
 }
 
@@ -23,16 +24,36 @@ impl Default for AppAccents {
     fn default() -> Self {
         Self {
             colors: HashMap::new(),
+            icons: HashMap::new(),
             refresh_at: Instant::now(),
         }
     }
 }
 
 impl AppAccents {
+    pub(super) fn icon(
+        &mut self,
+        ctx: &super::egui::Context,
+        extension: &str,
+    ) -> Option<&super::egui::TextureHandle> {
+        self.icons
+            .entry(extension.to_owned())
+            .or_insert_with(|| {
+                let image = associated_icon(extension)?;
+                let pixels = super::egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width() as usize, image.height() as usize],
+                    image.as_raw(),
+                );
+                Some(ctx.load_texture(format!("app-icon-{extension}"), pixels, Default::default()))
+            })
+            .as_ref()
+    }
+
     pub(super) fn get(&mut self, path: &Path) -> Color32 {
         let now = Instant::now();
         if now >= self.refresh_at || self.colors.len() >= 512 {
             self.colors.clear();
+            self.icons.clear();
             self.refresh_at = now + Duration::from_secs(15);
         }
         let extension = storage::extension(path);
@@ -48,27 +69,43 @@ impl AppAccents {
     }
 }
 
-fn association_color(extension: &str) -> Option<Color32> {
+fn association(extension: &str, kind: ASSOCSTR) -> Option<String> {
     let association: Vec<u16> = format!(".{extension}").encode_utf16().chain([0]).collect();
-    let query = |kind| {
-        let mut buffer = [0u16; 1024];
-        let mut length = buffer.len() as u32;
-        unsafe {
-            AssocQueryStringW(
-                ASSOCF_NONE,
-                kind,
-                PCWSTR(association.as_ptr()),
-                PCWSTR::null(),
-                PWSTR(buffer.as_mut_ptr()),
-                &mut length,
-            )
-            .ok()
-            .ok()?;
-        }
-        let value = String::from_utf16_lossy(&buffer[..buffer.iter().position(|&unit| unit == 0)?]);
-        (!value.is_empty()).then_some(value)
-    };
-    let executable = query(ASSOCSTR_EXECUTABLE);
+
+    let mut buffer = [0u16; 1024];
+    let mut length = buffer.len() as u32;
+    unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            kind,
+            PCWSTR(association.as_ptr()),
+            PCWSTR::null(),
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+        .ok()
+        .ok()?;
+    }
+    let value = String::from_utf16_lossy(&buffer[..buffer.iter().position(|&unit| unit == 0)?]);
+    (!value.is_empty()).then_some(value)
+}
+
+pub(super) fn associated_icon(extension: &str) -> Option<image::RgbaImage> {
+    association(extension, ASSOCSTR_EXECUTABLE)
+        .as_deref()
+        .and_then(executable_icon)
+        .or_else(|| {
+            let location = association(extension, ASSOCSTR_DEFAULTICON)?;
+            let (file, index) = location
+                .rsplit_once(',')
+                .and_then(|(file, index)| Some((file, index.trim().parse::<i32>().ok()?)))
+                .unwrap_or((&location, 0));
+            icon_resource(file.trim().trim_matches('"'), index)
+        })
+}
+
+fn association_color(extension: &str) -> Option<Color32> {
+    let executable = association(extension, ASSOCSTR_EXECUTABLE);
     let name = executable
         .as_deref()
         .and_then(|path| Path::new(path).file_stem())
@@ -76,13 +113,17 @@ fn association_color(extension: &str) -> Option<Color32> {
     if let Some(color) = name.and_then(brand_color) {
         return Some(color);
     }
-    if let Some(color) = query(ASSOCSTR_FRIENDLYAPPNAME)
+    if let Some(color) = association(extension, ASSOCSTR_FRIENDLYAPPNAME)
         .as_deref()
         .and_then(brand_color)
     {
         return Some(color);
     }
-    executable.as_deref().and_then(icon_color)
+    executable
+        .as_deref()
+        .and_then(executable_icon)
+        .as_ref()
+        .and_then(palette_color)
 }
 
 pub(super) fn brand_color(name: &str) -> Option<Color32> {
@@ -111,11 +152,17 @@ pub(super) fn brand_color(name: &str) -> Option<Color32> {
     Some(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
 }
 
-fn icon_color(executable: &str) -> Option<Color32> {
-    let path: Vec<u16> = executable.encode_utf16().chain([0]).collect();
+fn executable_icon(executable: &str) -> Option<image::RgbaImage> {
+    icon_resource(executable, 0)
+}
+
+fn icon_resource(file: &str, index: i32) -> Option<image::RgbaImage> {
+    let path: Vec<u16> = file.encode_utf16().chain([0]).collect();
     unsafe {
         let mut icon = HICON::default();
-        if ExtractIconExW(PCWSTR(path.as_ptr()), 0, None, Some(&mut icon), 1) != 1 || icon.0 == 0 {
+        if ExtractIconExW(PCWSTR(path.as_ptr()), index, Some(&mut icon), None, 1) != 1
+            || icon.0 == 0
+        {
             return None;
         }
         let mut info = ICONINFO::default();
@@ -130,7 +177,7 @@ fn icon_color(executable: &str) -> Option<Color32> {
                 let _ = DeleteObject(bitmap);
             }
         }
-        palette_color(&image?)
+        image
     }
 }
 

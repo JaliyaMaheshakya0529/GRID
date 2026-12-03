@@ -1,17 +1,91 @@
 use super::{Grid, ThumbnailSize, design, edit, egui, preview};
 
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::Path,
+};
+
+pub(super) struct Editor {
+    original: String,
+    draft: String,
+    crlf: bool,
+    bom: bool,
+    error: String,
+}
+
+impl Editor {
+    fn read(path: &Path) -> io::Result<String> {
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(2_097_153)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 2_097_152 || bytes.contains(&0) {
+            return Err(io::Error::other(
+                "The editor supports UTF-8 text up to 2 MiB.",
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| io::Error::other("Open this text encoding in the default app."))
+    }
+
+    fn open(path: &Path) -> io::Result<Self> {
+        let original = Self::read(path)?;
+        let crlf = original.contains("\r\n") && !original.replace("\r\n", "").contains('\n');
+        let bom = original.starts_with('\u{feff}');
+        let content = original.strip_prefix('\u{feff}').unwrap_or(&original);
+        let draft = if crlf {
+            content.replace("\r\n", "\n")
+        } else {
+            content.to_owned()
+        };
+        Ok(Self {
+            original,
+            draft,
+            crlf,
+            bom,
+            error: String::new(),
+        })
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        if Self::read(path)? != self.original {
+            return Err(io::Error::other(
+                "The file changed on disk. Copy your edits before reopening it.",
+            ));
+        }
+        let mut file = tempfile::NamedTempFile::new_in(
+            path.parent()
+                .ok_or_else(|| io::Error::other("Missing folder"))?,
+        )?;
+        if self.bom {
+            file.write_all(&[0xef, 0xbb, 0xbf])?;
+        }
+        if self.crlf {
+            file.write_all(self.draft.replace('\n', "\r\n").as_bytes())?;
+        } else {
+            file.write_all(self.draft.as_bytes())?;
+        }
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
 impl Grid {
     pub(super) fn show_quick_preview(&mut self, ctx: &egui::Context) {
         if self.deletion.is_some() || self.new_project.is_some() || self.option_search.is_some() {
             self.quick_preview = None;
+            self.preview_editor = None;
             return;
         }
-        let toggle = (self.quick_preview.is_some()
-            || (edit::focused_editor(ctx).is_none()
-                && !egui::Popup::is_any_open(ctx)
-                && !self.wire_gesture.in_progress()
-                && self.export_drag.is_none()
-                && self.export_handoff.is_none()))
+        let toggle = self.preview_editor.is_none()
+            && (self.quick_preview.is_some()
+                || (edit::focused_editor(ctx).is_none()
+                    && !egui::Popup::is_any_open(ctx)
+                    && !self.wire_gesture.in_progress()
+                    && self.export_drag.is_none()
+                    && self.export_handoff.is_none()))
             && ctx.input_mut(|input| {
                 input.events.iter().any(|event| {
                     matches!(
@@ -53,46 +127,117 @@ impl Grid {
         }
         let Some(id) = self.quick_preview.filter(|&id| present(id)) else {
             self.quick_preview = None;
+            self.preview_editor = None;
             return;
         };
         let card = &active.layout.cards[active.by_id[&id]];
         let path = active.project.root.join(&card.path);
         let tint = self.app_accents.get(&path);
-        let texture = self.thumbnails.visible(path, ThumbnailSize::Preview);
+        let texture = self
+            .thumbnails
+            .visible(path.clone(), ThumbnailSize::Preview);
+        let editable = preview::source_text(&path, &super::storage::extension(&path));
+        let mut save = false;
         let theme = self.theme;
         let viewport = ctx.content_rect().size();
         let bounds = egui::vec2(
-            (viewport.x - 88.).clamp(220., 1040.),
-            (viewport.y - 156.).clamp(160., 760.),
+            (viewport.x * 0.80).clamp(220., 920.),
+            ((viewport.y - 116.) * 0.76).clamp(100., 620.),
         );
         let dialog = egui::Modal::new(egui::Id::new("file-quick-preview"))
-            .frame(design::dialog_frame(theme))
+            .frame(
+                design::dialog_frame(theme)
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 0,
+                        top: 0,
+                        bottom: 4,
+                    })
+                    .corner_radius(4)
+                    .stroke(egui::Stroke::new(0.75_f32, theme.border)),
+            )
             .show(ctx, |ui| {
                 ui.set_width(bounds.x);
-                let closed = ui
-                    .horizontal(|ui| {
-                        let name = card.name();
-                        ui.add_sized(
-                            [(bounds.x - 54.).max(60.), 34.],
-                            egui::Label::new(design::heading(theme, &name, 18.)).truncate(),
-                        )
-                        .on_hover_text(card.path.display().to_string());
-                        design::chrome_button(
-                            ui,
-                            theme,
-                            design::Icon::Close,
-                            "Close preview (Space)",
-                            false,
-                            true,
-                        )
-                        .clicked()
-                    })
-                    .inner;
+                ui.spacing_mut().item_spacing.y = 3.;
+                let (bar, _) =
+                    ui.allocate_exact_size(egui::vec2(bounds.x, 28.), egui::Sense::hover());
+                let close = egui::Rect::from_min_max(
+                    bar.right_top() - egui::vec2(34., 0.),
+                    bar.right_bottom(),
+                );
+                let hit = ui.interact(close, ui.id().with("close-preview"), egui::Sense::click());
+                let enabled = self.preview_editor.is_none();
+                if enabled && hit.hovered() {
+                    ui.painter().rect_filled(close, 0, theme.danger);
+                }
+                design::chrome_icon(
+                    ui.painter(),
+                    close,
+                    design::Icon::Close,
+                    if enabled { theme.text } else { theme.muted },
+                );
+                if let Some(icon) = self
+                    .app_accents
+                    .icon(ctx, &super::storage::extension(&path))
+                {
+                    ui.painter().image(
+                        icon.id(),
+                        egui::Rect::from_center_size(
+                            bar.left_center() + egui::vec2(16., 0.),
+                            egui::vec2(18., 18.),
+                        ),
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                let title = design::fit_line(
+                    ui.painter(),
+                    &card.name(),
+                    design::display_font(14.),
+                    theme.text,
+                    bounds.x - 80.,
+                );
+                ui.painter()
+                    .galley(bar.center() - title.size() / 2., title, theme.text);
+                let closed = enabled && hit.clicked();
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(card.path.to_string_lossy()).color(theme.muted),
+                    )
+                    .truncate(),
+                );
+                ui.separator();
+                if let Some(editor) = &mut self.preview_editor {
+                    egui::ScrollArea::vertical()
+                        .max_height(bounds.y)
+                        .min_scrolled_height(bounds.y)
+                        .show(ui, |ui| {
+                            let response = ui.add(
+                                egui::TextEdit::multiline(&mut editor.draft)
+                                    .code_editor()
+                                    .desired_width(bounds.x)
+                                    .desired_rows(12),
+                            );
+                            edit::remember_field(&response);
+                        });
+                    if !editor.error.is_empty() {
+                        ui.colored_label(theme.danger, &editor.error);
+                    }
+                    ui.horizontal(|ui| {
+                        save = ui.add(design::primary(theme, "Save")).clicked()
+                            || ctx
+                                .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S));
+                        if ui.button("Discard edits").clicked() {
+                            self.preview_editor = None;
+                        }
+                    });
+                    return false;
+                }
                 let (rect, _) = ui.allocate_exact_size(bounds, egui::Sense::hover());
                 ui.painter()
                     .rect_filled(rect, 10, theme.background.lerp_to_gamma(tint, 0.07));
                 if let Some(texture) = &texture {
-                    preview::paint(ui.painter(), rect.shrink(8.), texture, 1., 1.);
+                    preview::paint(ui.painter(), rect.shrink(3.), texture, 1., 1.);
                 } else if self.thumbnails.is_finished(
                     &active.project.root.join(&card.path),
                     ThumbnailSize::Preview,
@@ -110,12 +255,55 @@ impl Grid {
                         egui::Spinner::new(),
                     );
                 }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if editable && ui.button("Edit text").clicked() {
+                        match Editor::open(&path) {
+                            Ok(editor) => self.preview_editor = Some(editor),
+                            Err(error) => self.status = error.to_string(),
+                        }
+                    }
+                    if ui.button("Open in app").clicked() {
+                        if let Err(error) = super::open_file(&path) {
+                            self.status = error;
+                        }
+                    }
+                });
                 closed
             });
-        if dialog.inner || dialog.should_close() {
+        if save {
+            if let Some(editor) = &mut self.preview_editor {
+                match editor.save(&path) {
+                    Ok(()) => {
+                        self.thumbnails.invalidate(&path);
+                        self.preview_editor = None;
+                    }
+                    Err(error) => editor.error = error.to_string(),
+                }
+            }
+        }
+        if self.preview_editor.is_none() && (dialog.inner || dialog.should_close()) {
             self.quick_preview = None;
         }
     }
+}
+
+#[test]
+fn text_save_preserves_bom_and_line_endings_and_detects_external_edits() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("notes.txt");
+    fs::write(&path, "\u{feff}hello\r\n")?;
+    let mut editor = Editor::open(&path)?;
+    editor.draft.push_str("another line\n");
+    editor.save(&path)?;
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        "\u{feff}hello\r\nanother line\r\n"
+    );
+    fs::write(&path, "edited externally")?;
+    assert!(editor.save(&path).is_err());
+    assert_eq!(fs::read_to_string(&path)?, "edited externally");
+    Ok(())
 }
 
 #[test]

@@ -369,6 +369,7 @@ impl Grid {
                             ui.label("Pan   Drag the background or scroll with two fingers");
                             ui.label("Zoom   Mouse wheel or pinch");
                             ui.label("Connect files   Shift + right-drag");
+                            ui.label("Cut connections   Ctrl + right-drag");
                             ui.label("Item actions   Right-click");
                         });
                         let caption = Rect::from_min_max(
@@ -470,7 +471,8 @@ impl Grid {
 
     pub(super) fn sidebar(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
-        egui::SidePanel::left("activity")
+        let mut projects_button = Rect::NOTHING;
+        let rail = egui::SidePanel::left("activity")
             .resizable(false)
             .show_separator_line(true)
             .exact_width(theme.rail_width)
@@ -481,16 +483,19 @@ impl Grid {
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    if design::chrome_button(
+                    let projects = design::chrome_button(
                         ui,
                         theme,
                         design::Icon::Folder,
                         "Projects",
                         self.sidebar && !self.list,
                         true,
-                    )
-                    .clicked()
-                    {
+                    );
+                    projects_button = projects.rect;
+                    if projects.hovered() && !self.sidebar {
+                        self.projects_hover = true;
+                    }
+                    if projects.clicked() {
                         self.list = false;
                         self.sidebar = true;
                     }
@@ -508,6 +513,49 @@ impl Grid {
                     }
                 });
             });
+        if self.sidebar {
+            self.projects_hover = false;
+        }
+        let origin = rail.response.rect.right_top();
+        let size = vec2(
+            self.sidebar_width.unwrap_or(theme.sidebar_width),
+            rail.response.rect.height(),
+        );
+        let bounds = Rect::from_min_size(origin, size);
+        let bridge = Rect::from_min_max(
+            projects_button.min,
+            pos2(origin.x, projects_button.bottom()),
+        );
+        self.projects_hover &= ctx
+            .pointer_hover_pos()
+            .is_some_and(|p| bounds.contains(p) || bridge.contains(p));
+        let slide = design::ease(
+            ctx,
+            egui::Id::new("projects-hover-slide"),
+            self.projects_hover,
+        );
+        if slide > 0. && !self.sidebar {
+            let visible = Rect::from_min_size(origin, vec2(size.x * slide, size.y));
+            egui::Area::new(egui::Id::new("projects-hover"))
+                .fixed_pos(origin)
+                .movable(false)
+                .fade_in(false)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.set_min_size(visible.size());
+                    ui.set_clip_rect(visible.intersect(ui.clip_rect()));
+                    ui.painter().rect_filled(visible, 0, theme.panel);
+                    let full = bounds
+                        .translate(vec2(visible.width() - size.x, 0.))
+                        .shrink2(vec2(14., 10.));
+                    let mut contents = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(full)
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    self.project_sidebar_contents(&mut contents);
+                });
+        }
         let progress = design::ease(ctx, egui::Id::new("projects-sidebar-slide"), self.sidebar);
         if progress <= 0.0 {
             return;

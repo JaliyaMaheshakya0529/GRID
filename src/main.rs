@@ -221,6 +221,15 @@ impl Active {
         self.mark_dirty(ctx);
     }
 
+    fn translate_cards(&mut self, id: u64, delta: Vec2) {
+        let group = self.selection.contains(&id);
+        for card in &mut self.layout.cards {
+            if card.id == id || group && self.selection.contains(&card.id) {
+                card.point = (Vec2::from(card.point) + delta).into();
+            }
+        }
+    }
+
     fn clear_selection(&mut self) {
         self.selected = None;
         self.selection.clear();
@@ -449,6 +458,9 @@ struct Grid {
     settings: Settings,
     active: Option<Active>,
     sidebar: bool,
+    projects_hover: bool,
+    cutter: connections::Cutter,
+    preview_editor: Option<quick_preview::Editor>,
     sidebar_width: Option<f32>,
     project_query: String,
     back_projects: Vec<Option<String>>,
@@ -527,6 +539,9 @@ impl Grid {
             settings,
             active: None,
             sidebar: true,
+            projects_hover: false,
+            cutter: Default::default(),
+            preview_editor: None,
             sidebar_width: None,
             project_query: String::new(),
             back_projects: Vec::new(),
@@ -663,6 +678,8 @@ impl Grid {
         self.picker_import.clear();
         self.search = false;
         self.list = false;
+        self.preview_editor = None;
+        self.cutter = Default::default();
         self.thumbnails.clear_view();
         self.quick_preview = None;
         self.hovered_file = None;
@@ -1424,8 +1441,9 @@ impl Grid {
                                     ctx.request_repaint_after(Duration::from_millis(12));
                                 }
                                 ExportStep::DropOnCanvas(cursor) => {
-                                    card.point =
-                                        ((cursor - drag.grab_offset - origin) / zoom).into();
+                                    let delta = (cursor - drag.grab_offset - origin) / zoom
+                                        - Vec2::from(card.point);
+                                    active.translate_cards(drag.card, delta);
                                     active.mark_edited(ctx);
                                 }
                                 ExportStep::HandOff => {
@@ -1455,17 +1473,34 @@ impl Grid {
                     .iter_mut()
                     .find(|card| ui.id().with(("card", card.id)) == dragged)
                 {
-                    let point = Vec2::from(card.point) + delta / zoom;
-                    card.point = point.into();
+                    let id = card.id;
+                    active.translate_cards(id, delta / zoom);
                     active.camera = None;
                     active.mark_edited(ctx);
                 }
             }
         }
+        let group_offset = export_preview.and_then(|(id, pos)| {
+            active
+                .selection
+                .contains(&id)
+                .then(|| pos - screen(active.layout.cards[active.by_id[&id]].point))
+        });
+        let group_selection = group_offset.map(|_| active.selection.clone());
         let card_rect = |card: &Card| {
-            let position = export_preview
-                .filter(|(id, _)| *id == card.id)
-                .map_or_else(|| screen(card.point), |(_, point)| point);
+            let position = export_preview.filter(|(id, _)| *id == card.id).map_or_else(
+                || {
+                    screen(card.point)
+                        + group_offset
+                            .filter(|_| {
+                                group_selection
+                                    .as_ref()
+                                    .is_some_and(|ids| ids.contains(&card.id))
+                            })
+                            .unwrap_or_default()
+                },
+                |(_, point)| point,
+            );
             Rect::from_min_size(position, CARD_SIZE * zoom)
         };
         let mut visible: Vec<_> = active
@@ -1495,26 +1530,37 @@ impl Grid {
             && !self.search
             && self.export_drag.is_none()
             && self.export_handoff.is_none();
-        let gesture_active = if gestures_enabled && (shift || self.wire_gesture.in_progress()) {
+        let (cutting, cuts) = if gestures_enabled && self.quick_preview.is_none() {
+            // Hit testing also reads the egui context. Release the input lock first.
             let events = ctx.input(|input| input.events.clone());
-            let targets: Vec<_> = visible
-                .iter()
-                .filter_map(|(index, bounds)| {
-                    let card = &active.layout.cards[*index];
-                    card.present.then_some((card.id, *bounds))
-                })
-                .collect();
-            let (handled, connected) = self.wire_gesture.update(&events, &targets, unobstructed);
-            if let Some((from, to)) = connected {
-                active.connect(from, to, ctx);
-                self.status.clear();
-            }
-            handled
+            self.cutter.update(&events, unobstructed)
         } else {
-            self.wire_gesture.cancel();
-            false
+            self.cutter = Default::default();
+            (false, Vec::new())
         };
+        let gesture_active =
+            if !cutting && gestures_enabled && (shift || self.wire_gesture.in_progress()) {
+                let events = ctx.input(|input| input.events.clone());
+                let targets: Vec<_> = visible
+                    .iter()
+                    .filter_map(|(index, bounds)| {
+                        let card = &active.layout.cards[*index];
+                        card.present.then_some((card.id, *bounds))
+                    })
+                    .collect();
+                let (handled, connected) =
+                    self.wire_gesture.update(&events, &targets, unobstructed);
+                if let Some((from, to)) = connected {
+                    active.connect(from, to, ctx);
+                    self.status.clear();
+                }
+                handled
+            } else {
+                self.wire_gesture.cancel();
+                false
+            };
         design::canvas_background(theme, &painter, rect, pan, zoom);
+        let mut severed = Vec::new();
         for wire in &active.layout.wires {
             let Some((&from, &to)) = active.by_id.get(&wire.from).zip(active.by_id.get(&wire.to))
             else {
@@ -1524,6 +1570,10 @@ impl Grid {
                 card_rect(&active.layout.cards[from]),
                 card_rect(&active.layout.cards[to]),
             );
+            if connections::crosses(points, &cuts) {
+                severed.push((wire.from, wire.to));
+                continue;
+            }
             let [start, _, _, end] = points;
             if !rect.intersects(Rect::from_two_pos(start, end).expand(100.0)) {
                 continue;
@@ -1568,6 +1618,13 @@ impl Grid {
             }
         }
 
+        if !severed.is_empty() {
+            active
+                .layout
+                .wires
+                .retain(|wire| !severed.contains(&(wire.from, wire.to)));
+            active.mark_edited(ctx);
+        }
         let mut click = None;
         let mut drag_selection = None;
         let mut delete_card = None;
@@ -1627,13 +1684,11 @@ impl Grid {
                 rect,
                 zoom,
             );
-            let response = ui
-                .interact(
-                    card_hit,
-                    ui.id().with(("card", card.id)),
-                    Sense::click_and_drag(),
-                )
-                .on_hover_text_at_pointer(card.path.display().to_string());
+            let response = ui.interact(
+                card_hit,
+                ui.id().with(("card", card.id)),
+                Sense::click_and_drag(),
+            );
             let path = active.project.root.join(&card.path);
             let export =
                 (card.present && can_draw_detail && export_handle.is_positive()).then(|| {
@@ -1665,7 +1720,7 @@ impl Grid {
             if interaction.clicked() {
                 click = Some(card.id);
             }
-            if !gesture_active && !shift && self.export_drag.is_none() {
+            if !gesture_active && !cutting && !shift && self.export_drag.is_none() {
                 design::context_menu(&interaction, |ui| {
                     if card.present
                         && design::menu_action(ui, theme, design::Icon::Open, "Open file")
@@ -1741,7 +1796,7 @@ impl Grid {
                 } else {
                     ThumbnailSize::Compact
                 };
-                self.thumbnails.visible(path, size)
+                self.thumbnails.visible(path.clone(), size)
             } else {
                 None
             };
@@ -1756,6 +1811,45 @@ impl Grid {
                     tint,
                 );
             }
+            if interaction.hovered()
+                && (zoom * 100.0).round() <= 45.0
+                && !moving_card
+                && !cutting
+                && !gesture_active
+                && self.quick_preview.is_none()
+                && card.present
+            {
+                if let Some(pointer) = ctx.pointer_hover_pos() {
+                    let size = vec2(228., 154.).min(window.size());
+                    let corner = (pointer + vec2(18., 18.))
+                        .min(window.max - size)
+                        .max(window.min);
+                    let popup = Rect::from_min_size(corner, size);
+                    let overlay = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        response.id.with("zoom-preview"),
+                    ));
+                    overlay.rect_filled(popup, 8., theme.panel);
+                    let image =
+                        Rect::from_min_max(popup.min + vec2(6., 6.), popup.max - vec2(6., 30.));
+                    if let Some(tex) = self
+                        .thumbnails
+                        .visible(path.clone(), ThumbnailSize::Detailed)
+                        .as_ref()
+                        .or(texture.as_ref())
+                    {
+                        preview::paint(&overlay, image, tex, 1., 1.);
+                    }
+                    let title = design::fit_line(
+                        &overlay,
+                        &card.name(),
+                        design::display_font(14.),
+                        theme.text,
+                        size.x - 16.,
+                    );
+                    overlay.galley(popup.left_bottom() + vec2(8., -23.), title, theme.text);
+                }
+            }
             if !can_draw_detail {
                 painter.rect_stroke(
                     card_rect,
@@ -1764,6 +1858,20 @@ impl Grid {
                     egui::StrokeKind::Inside,
                 );
                 continue;
+            }
+            if card.present {
+                if let Some(icon) = self.app_accents.icon(ctx, &ext) {
+                    let icon_rect = Rect::from_min_size(
+                        preview.min + vec2(4., 4.) * zoom,
+                        Vec2::splat(20. * zoom),
+                    );
+                    painter.image(
+                        icon.id(),
+                        icon_rect,
+                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                }
             }
             let badge = if !card.present {
                 "Missing".to_owned()
@@ -1829,7 +1937,8 @@ impl Grid {
         if let Some(id) = drag_selection {
             active.select(id, false);
         }
-        if (gesture_active || shift) && ctx.pointer_hover_pos().is_some_and(unobstructed) {
+        if (gesture_active || cutting || shift) && ctx.pointer_hover_pos().is_some_and(unobstructed)
+        {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         let import_clicked = active.layout.cards.is_empty()
@@ -2253,6 +2362,28 @@ mod tests {
             export_step(window, false, outside, true, false),
             ExportStep::Cancel
         );
+    }
+
+    #[test]
+    fn dragging_selected_cards_preserves_their_relative_positions() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root)?;
+        let ctx = egui::Context::default();
+        let mut grid = Grid::open(temp.path().join("data"), &ctx, Instant::now())?;
+        grid.add_project(root, false, &ctx);
+        let active = grid.active.as_mut().unwrap();
+        for (i, name) in ["a", "b", "c"].iter().enumerate() {
+            active.add_file((*name).into(), Some([i as f32 * 100., 0.]));
+        }
+        let first = active.layout.cards[0].id;
+        let second = active.layout.cards[1].id;
+        active.select(first, false);
+        active.select(second, true);
+        active.translate_cards(first, vec2(9., -7.));
+        let positions: Vec<_> = active.layout.cards.iter().map(|c| c.point).collect();
+        assert_eq!(positions, [[9., -7.], [109., -7.], [200., 0.]]);
+        Ok(())
     }
 
     #[test]
