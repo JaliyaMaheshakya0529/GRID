@@ -17,13 +17,15 @@ notify = "8"
 walkdir = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico", "tiff", "dds", "exr", "ff", "hdr", "pnm", "qoi", "tga"] }
 flate2 = "1"
+base64 = "0.22"
+roxmltree = "0.21"
 resvg = { version = "0.47", default-features = false, features = ["text", "raster-images"] }
 
 tempfile = "3"
 
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
-windows = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_Graphics_Gdi", "Data_Pdf", "Storage_Streams", "Foundation", "Win32_UI_Shell"] }
+windows = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_Graphics_Gdi", "Data_Pdf", "Storage_Streams", "Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
 [profile.release]

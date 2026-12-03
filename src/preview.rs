@@ -25,8 +25,17 @@ fn decode(
     limits.max_image_width = Some(dimension);
     limits.max_image_height = Some(dimension);
     limits.max_alloc = Some(128 << 20);
-    reader.limits(limits);
-    reader.decode().ok()
+    reader.limits(limits.clone());
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok();
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
+    Some(image)
 }
 
 pub(super) fn decode_embedded(
@@ -51,14 +60,22 @@ pub(super) fn decode_embedded(
     decode(reader, 4096)
 }
 
-fn zip_preview(path: &Path, extension: &str) -> Option<DynamicImage> {
+enum PackagePreview {
+    Image(DynamicImage),
+    Excerpt(String),
+}
+
+fn zip_preview(path: &Path, extension: &str) -> Option<PackagePreview> {
     let names: &[&str] = match extension {
         "kra" | "ora" => &["preview.png", "Thumbnails/thumbnail.png", "mergedimage.png"],
         "odt" | "ods" | "odp" | "odg" => &["Thumbnails/thumbnail.png"],
-        "docx" | "xlsx" | "pptx" | "docm" | "xlsm" | "pptm" => &[
+        "idml" | "xd" | "mogrt" => &["thumbnail.png", "thumb.png", "preview.png"],
+        extension if super::document_preview::office_format(extension) => &[
             "docProps/thumbnail.jpeg",
             "docProps/thumbnail.png",
             "docProps/thumbnail.jpg",
+            "Metadata/Thumbnail.png",
+            "Metadata/thumbnail.png",
         ],
         "zip" | "cbz" => &[],
         _ => return None,
@@ -91,11 +108,12 @@ fn zip_preview(path: &Path, extension: &str) -> Option<DynamicImage> {
             && bytes.len() as u64 <= max
             && let Some(image) = decode_embedded(&bytes, None)
         {
-            return Some(image);
+            return Some(PackagePreview::Image(image));
         }
     }
     if extension != "zip" {
-        return None;
+        return super::document_preview::package_excerpt(&mut archive, extension)
+            .map(PackagePreview::Excerpt);
     }
     let mut contents = format!("ZIP · {} entries", archive.len());
     let mut listed = 0;
@@ -112,10 +130,10 @@ fn zip_preview(path: &Path, extension: &str) -> Option<DynamicImage> {
             }
         }
     }
-    Some(page(&contents))
+    Some(PackagePreview::Excerpt(contents))
 }
 
-fn svg(path: &Path) -> Option<DynamicImage> {
+fn svg(path: &Path, resolution: u32) -> Option<DynamicImage> {
     use resvg::{tiny_skia, usvg};
     let file = std::fs::File::open(path).ok()?;
     let mut input: Box<dyn Read> = if crate::storage::extension(path) == "svgz" {
@@ -186,7 +204,7 @@ fn svg(path: &Path) -> Option<DynamicImage> {
     });
     let tree = usvg::Tree::from_data(&bytes, &options).ok()?;
     let size = tree.size();
-    let scale = (320. / size.width().max(size.height())).min(16.);
+    let scale = (resolution as f32 / size.width().max(size.height())).min(16.);
     let width = (size.width() * scale).ceil().max(1.) as u32;
     let height = (size.height() * scale).ceil().max(1.) as u32;
     let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
@@ -207,7 +225,7 @@ fn svg(path: &Path) -> Option<DynamicImage> {
     Some(RgbaImage::from_raw(width, height, pixels)?.into())
 }
 
-fn pdf(path: &Path) -> Option<DynamicImage> {
+fn pdf(path: &Path, resolution: u32) -> Option<DynamicImage> {
     use windows::{
         Data::Pdf::*,
         Foundation::IAsyncOperation,
@@ -234,9 +252,9 @@ fn pdf(path: &Path) -> Option<DynamicImage> {
     let options = PdfPageRenderOptions::new().ok()?;
     let size = page.Size().ok()?;
     if size.Width > size.Height {
-        options.SetDestinationWidth(320).ok()?;
+        options.SetDestinationWidth(resolution).ok()?;
     } else {
-        options.SetDestinationHeight(320).ok()?;
+        options.SetDestinationHeight(resolution).ok()?;
     }
     let stream = InMemoryRandomAccessStream::new().ok()?;
     let render = page
@@ -246,7 +264,11 @@ fn pdf(path: &Path) -> Option<DynamicImage> {
     let _ = render.Close();
     rendered.ok()?;
     page.Close().ok()?;
-    let len = stream.Size().ok()?.min(1 << 20) as u32;
+    let len = stream.Size().ok()?;
+    if len > 8 << 20 {
+        return None;
+    }
+    let len = len as u32;
     let input = stream.GetInputStreamAt(0).ok()?;
     let reader = DataReader::CreateDataReader(&input).ok()?;
     let loaded = reader.LoadAsync(len).ok()?;
@@ -259,7 +281,7 @@ fn pdf(path: &Path) -> Option<DynamicImage> {
     image::load_from_memory(&bytes).ok()
 }
 
-fn shell(path: &Path) -> Option<DynamicImage> {
+fn shell(path: &Path, resolution: u32) -> Option<DynamicImage> {
     // GRID caches the generated image itself. Force extraction from the current file.
     unsafe {
         let item: IShellItem =
@@ -270,7 +292,7 @@ fn shell(path: &Path) -> Option<DynamicImage> {
         cache
             .GetThumbnail(
                 &item,
-                320,
+                resolution.clamp(32, 1024),
                 WTS_FORCEEXTRACTION,
                 Some(&mut shared),
                 None,
@@ -279,6 +301,15 @@ fn shell(path: &Path) -> Option<DynamicImage> {
             .ok()?;
         let shared = shared?;
         let bitmap = shared.GetSharedBitmap().ok()?;
+        bitmap_pixels(bitmap, shared.GetFormat().ok() == Some(WTSAT_ARGB)).map(Into::into)
+    }
+}
+
+pub(super) fn bitmap_pixels(bitmap: HBITMAP, alpha: bool) -> Option<RgbaImage> {
+    unsafe {
+        if bitmap == HBITMAP::default() {
+            return None;
+        }
         let dc = CreateCompatibleDC(None);
         let result = (|| {
             let mut meta = BITMAP::default();
@@ -318,9 +349,16 @@ fn shell(path: &Path) -> Option<DynamicImage> {
             }
             for p in pixels.chunks_exact_mut(4) {
                 p.swap(0, 2);
-                p[3] = 255;
+                if !alpha {
+                    p[3] = 255;
+                } else if p[3] > 0 && p[3] < 255 {
+                    let alpha = u16::from(p[3]);
+                    for channel in &mut p[..3] {
+                        *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                    }
+                }
             }
-            Some(RgbaImage::from_raw(w as u32, h as u32, pixels)?.into())
+            RgbaImage::from_raw(w as u32, h as u32, pixels)
         })();
         let _ = DeleteDC(dc);
         result
@@ -367,25 +405,34 @@ fn excerpt(bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn page(text: &str) -> DynamicImage {
+pub(super) fn page(text: &str) -> DynamicImage {
+    text_image(text, 1.0, 7)
+}
+
+fn text_image(text: &str, scale: f32, lines: u32) -> DynamicImage {
     use ab_glyph::{Font, FontRef, point};
     let font = FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR).unwrap();
-    let mut img = RgbaImage::from_pixel(320, 144, image::Rgba([35, 42, 55, 255]));
+    let mut img = RgbaImage::from_pixel(
+        (320. * scale) as u32,
+        ((25. + lines as f32 * 17.) * scale) as u32,
+        image::Rgba([35, 42, 55, 255]),
+    );
     let (mut x, mut y) = (12., 19.);
     for c in text.chars() {
         if c == '\n' || x > 300. {
             x = 12.;
             y += 17.;
         }
-        if y > 139. {
+        if y > 20. + (lines - 1) as f32 * 17. {
             break;
         }
         if c == '\n' {
             continue;
         }
-        if let Some(g) =
-            font.outline_glyph(font.glyph_id(c).with_scale_and_position(17., point(x, y)))
-        {
+        if let Some(g) = font.outline_glyph(
+            font.glyph_id(c)
+                .with_scale_and_position(17. * scale, point(x * scale, y * scale)),
+        ) {
             let min = g.px_bounds().min;
             g.draw(|i, j, a| {
                 if let Some(p) = img.get_pixel_mut_checked(
@@ -455,7 +502,7 @@ fn format_page(extension: &str) -> DynamicImage {
     image.into()
 }
 
-fn text_page(path: &Path, extension: &str) -> Option<DynamicImage> {
+fn text_page(path: &Path, extension: &str, resolution: u32) -> Option<DynamicImage> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .ok()?
@@ -468,7 +515,16 @@ fn text_page(path: &Path, extension: &str) -> Option<DynamicImage> {
     ) {
         return Some(format_page(extension));
     }
-    Some(excerpt(&bytes).map_or_else(|| format_page(extension), |text| page(&text)))
+    Some(excerpt(&bytes).map_or_else(
+        || format_page(extension),
+        |text| {
+            if resolution >= 768 {
+                text_image(&text, 2.5, 16)
+            } else {
+                page(&text)
+            }
+        },
+    ))
 }
 
 fn pdf_backed(path: &Path) -> bool {
@@ -481,30 +537,56 @@ fn pdf_backed(path: &Path) -> bool {
 
 pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
     let extension = crate::storage::extension(path);
-    let image = if matches!(
-        extension.as_str(),
-        "txt" | "md" | "log" | "csv" | "json" | "toml" | "yaml" | "yml"
-    ) {
-        text_page(path, &extension)
+    let resolution = width.max(height).max(320);
+    let image = if source_text(path, &extension) {
+        text_page(path, &extension, resolution)
     } else {
-        raster(path)
+        let mut package_excerpt = None;
+        let camera = matches!(
+            extension.as_str(),
+            "dng" | "cr2" | "nef" | "nrw" | "arw" | "orf" | "rw2"
+        );
+        camera
+            .then(|| super::document_preview::camera_preview(path))
+            .flatten()
+            .or_else(|| raster(path))
             .or_else(|| match extension.as_str() {
-                "psd" | "psb" => super::photoshop_preview::load(path),
-                "svg" | "svgz" => svg(path),
-                _ => zip_preview(path, &extension),
+                "psd" | "psb" | "psdt" | "pdd" => {
+                    super::photoshop_preview::load_at(path, resolution)
+                }
+                "svg" | "svgz" => svg(path, resolution),
+                _ => match zip_preview(path, &extension) {
+                    Some(PackagePreview::Image(image)) => Some(image),
+                    Some(PackagePreview::Excerpt(excerpt)) => {
+                        package_excerpt = Some(excerpt);
+                        None
+                    }
+                    None => None,
+                },
             })
+            .or_else(|| super::document_preview::adobe_preview(path, &extension))
             .or_else(|| {
-                if extension == "pdf" || extension == "ai" && pdf_backed(path) {
-                    pdf(path)
+                if extension == "pdf"
+                    || matches!(extension.as_str(), "ai" | "ait") && pdf_backed(path)
+                {
+                    pdf(path, resolution)
                 } else {
                     None
                 }
             })
             .or_else(|| unsafe {
                 CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-                let result = shell(path);
+                let result = shell(path, resolution);
                 CoUninitialize();
                 result
+            })
+            .or_else(|| package_excerpt.map(|excerpt| page(&excerpt)))
+            .or_else(|| {
+                if matches!(extension.as_str(), "mdb" | "accdb") {
+                    super::document_preview::access_excerpt(path).map(|excerpt| page(&excerpt))
+                } else {
+                    None
+                }
             })
             .or_else(|| {
                 if matches!(
@@ -522,7 +604,7 @@ pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
                 ) {
                     return None;
                 }
-                text_page(path, &extension)
+                text_page(path, &extension, resolution)
             })
     }?;
     if image.width() <= width && image.height() <= height {
@@ -532,6 +614,109 @@ pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
     }
 }
 
+fn source_text(path: &Path, extension: &str) -> bool {
+    matches!(
+        extension,
+        "txt"
+            | "md"
+            | "mdx"
+            | "rst"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "ini"
+            | "cfg"
+            | "env"
+            | "json"
+            | "jsonc"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "xaml"
+            | "xsl"
+            | "htm"
+            | "html"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "vue"
+            | "svelte"
+            | "js"
+            | "jsx"
+            | "jsxinc"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "mts"
+            | "cts"
+            | "rs"
+            | "py"
+            | "pyw"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "cs"
+            | "fs"
+            | "fsx"
+            | "vb"
+            | "c"
+            | "h"
+            | "cpp"
+            | "cxx"
+            | "cc"
+            | "hpp"
+            | "swift"
+            | "m"
+            | "mm"
+            | "dart"
+            | "rb"
+            | "php"
+            | "pl"
+            | "lua"
+            | "zig"
+            | "sql"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "psm1"
+            | "psd1"
+            | "sln"
+            | "slnx"
+            | "csproj"
+            | "vcxproj"
+            | "rsproj"
+            | "ipynb"
+            | "srt"
+            | "vtt"
+            | "cube"
+            | "mogrtxml"
+    ) || path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            [
+                "Dockerfile",
+                "Containerfile",
+                "Makefile",
+                "CMakeLists.txt",
+                ".gitignore",
+                ".gitattributes",
+                ".editorconfig",
+                ".env",
+            ]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+        })
+}
+
 #[test]
 fn previews_content_without_relying_on_extension() {
     assert_eq!(excerpt(b"hello\r\nworld").as_deref(), Some("hello\nworld"));
@@ -539,6 +724,35 @@ fn previews_content_without_relying_on_extension() {
     assert_eq!(excerpt(&[0, 255]), None);
     assert_eq!(excerpt(&[]).as_deref(), Some("Empty file"));
     assert_ne!(page("A").to_rgba8(), page("B").to_rgba8());
+}
+
+#[test]
+fn previews_code_as_source_text() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (name, code) in [
+        ("index.html", "<script>console.log('source')</script>"),
+        ("main.css", ".card { padding: 1rem; }"),
+        ("main.rs", "fn main() {}"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, code)?;
+        assert_eq!(render(&path, 320, 200).unwrap(), page(code).into_rgba8());
+    }
+    Ok(())
+}
+
+#[test]
+fn high_resolution_preview_keeps_vector_detail() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("large.svg");
+    std::fs::write(
+        &file,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="600"><rect width="1200" height="600" fill="red"/></svg>"#,
+    )?;
+    let quick = render(&file, 1024, 768).unwrap();
+    assert_eq!(quick.dimensions(), (1024, 512));
+    assert_eq!(quick.get_pixel(500, 250).0, [255, 0, 0, 255]);
+    Ok(())
 }
 pub fn paint(
     p: &eframe::egui::Painter,
@@ -591,10 +805,6 @@ fn renders_embedded_design_document_and_svg_previews() {
     let pixel = *render(&file, 80, 46).unwrap().get_pixel(20, 20);
     assert_eq!(pixel.0, [255, 0, 0, 128]);
 }
-pub fn peek(ui: &mut eframe::egui::Ui, t: &eframe::egui::TextureHandle) {
-    let s = t.size_vec2();
-    ui.image((t.id(), s * (300. / s.x).min(200. / s.y)));
-}
 
 #[test]
 #[ignore = "Requires the Windows Shell image thumbnail provider"]
@@ -607,7 +817,7 @@ fn shell_extracts_a_fresh_thumbnail_after_an_overwrite() {
     let extract = || {
         let image = unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
-            let image = shell(&path);
+            let image = shell(&path, 320);
             CoUninitialize();
             image
         };

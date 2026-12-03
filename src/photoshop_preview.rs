@@ -6,7 +6,16 @@ use std::{
     path::Path,
 };
 
-pub(super) fn load(path: &Path) -> Option<DynamicImage> {
+#[cfg(test)]
+fn load(path: &Path) -> Option<DynamicImage> {
+    load_at(path, 320)
+}
+
+pub(super) fn load_at(path: &Path, resolution: u32) -> Option<DynamicImage> {
+    load_document(path, resolution, false).or_else(|| load_document(path, resolution, true))
+}
+
+fn load_document(path: &Path, resolution: u32, embedded: bool) -> Option<DynamicImage> {
     let mut file = BufReader::new(File::open(path).ok()?);
     let length = file.get_ref().metadata().ok()?.len();
     let header = read::<26>(&mut file)?;
@@ -34,8 +43,8 @@ pub(super) fn load(path: &Path) -> Option<DynamicImage> {
     if resource_end > length {
         return None;
     }
-    if let Some(image) = thumbnail(&mut file, resource_end) {
-        return Some(image);
+    if embedded {
+        return thumbnail(&mut file, resource_end);
     }
     file.seek(SeekFrom::Start(resource_end)).ok()?;
     let layer_bytes = if version == 1 {
@@ -86,9 +95,10 @@ pub(super) fn load(path: &Path) -> Option<DynamicImage> {
         offsets.push(offset);
     }
     let data_start = file.stream_position().ok()?;
-    let max_dimension = width.max(height).max(320);
-    let output_width = (width * 320 / max_dimension).max(1);
-    let output_height = (height * 320 / max_dimension).max(1);
+    let resolution = resolution.clamp(1, 1024) as usize;
+    let max_dimension = width.max(height).max(resolution);
+    let output_width = (width * resolution / max_dimension).max(1);
+    let output_height = (height * resolution / max_dimension).max(1);
     let mut samples = vec![[0; 4]; output_width * output_height];
     let mut row = vec![0; row_bytes];
     let mut packed = Vec::new();

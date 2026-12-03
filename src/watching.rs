@@ -110,7 +110,8 @@ impl Active {
         };
         if relative.as_os_str().is_empty()
             || storage::ignored(relative, &self.excluded)
-            || (self.layout.is_hidden(relative) && !self.layout.visibility.has_restored_files_in(relative))
+            || (self.layout.is_hidden(relative)
+                && !self.layout.visibility.has_restored_files_in(relative))
             || (folder_metadata && self.folders.contains(relative))
         {
             return;

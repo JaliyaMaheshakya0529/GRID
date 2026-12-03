@@ -596,7 +596,11 @@ mod tests {
         let active = grid.active.as_ref().unwrap();
         assert_eq!(active.project.id, project.id);
         assert!(active.layout.is_hidden(Path::new("loose.txt")));
-        assert!(active.layout.is_hidden(Path::new("assets/nested/sample.txt")));
+        assert!(
+            active
+                .layout
+                .is_hidden(Path::new("assets/nested/sample.txt"))
+        );
         assert_eq!(active.layout.cards[0].path, Path::new("visible.txt"));
         assert_eq!(active.layout.cards.len(), 1);
         assert!(active.folders.is_empty());

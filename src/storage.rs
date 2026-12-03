@@ -94,7 +94,9 @@ pub struct FileVisibility {
 impl FileVisibility {
     pub fn is_hidden(&self, path: &Path) -> bool {
         !self.restored_files.contains(path)
-            && path.ancestors().any(|path| self.hidden_paths.contains(path))
+            && path
+                .ancestors()
+                .any(|path| self.hidden_paths.contains(path))
     }
 
     pub fn hide(&mut self, path: PathBuf) {
@@ -114,7 +116,9 @@ impl FileVisibility {
     }
 
     pub fn has_restored_files_in(&self, path: &Path) -> bool {
-        self.restored_files.iter().any(|file| file.starts_with(path))
+        self.restored_files
+            .iter()
+            .any(|file| file.starts_with(path))
     }
 
     pub fn has_hidden_items(&self) -> bool {
@@ -430,11 +434,19 @@ pub fn import(project: &Project, source: &Path) -> io::Result<Imported> {
     import_file(project, source, None)
 }
 
-pub fn copy_into_project(project: &Project, source: &Path, visibility: &FileVisibility) -> io::Result<Imported> {
+pub fn copy_into_project(
+    project: &Project,
+    source: &Path,
+    visibility: &FileVisibility,
+) -> io::Result<Imported> {
     import_file(project, source, Some(visibility))
 }
 
-fn import_file(project: &Project, source: &Path, copy: Option<&FileVisibility>) -> io::Result<Imported> {
+fn import_file(
+    project: &Project,
+    source: &Path,
+    copy: Option<&FileVisibility>,
+) -> io::Result<Imported> {
     if !source.is_file() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -483,12 +495,7 @@ fn import_file(project: &Project, source: &Path, copy: Option<&FileVisibility>) 
             Err(error) => return Err(error),
         }
     }
-    let mut input = fs::File::open(&source)?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".grid-import-")
-        .tempfile_in(&folder)?;
-    io::copy(&mut input, &mut temp)?;
-    temp.as_file().sync_all()?;
+    let mut staged: Option<tempfile::NamedTempFile> = None;
     let original = source
         .file_name()
         .ok_or_else(|| io::Error::other("Missing file name"))?;
@@ -505,6 +512,35 @@ fn import_file(project: &Project, source: &Path, copy: Option<&FileVisibility>) 
             }
         }
         let candidate = folder.join(name);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                let existing = candidate.canonicalize().ok();
+                let input = staged.as_ref().map_or(source.as_path(), |temp| temp.path());
+                if let Some(relative) = existing
+                    .as_deref()
+                    .and_then(|path| path.strip_prefix(&root).ok())
+                    && copy.is_none_or(|visibility| visibility.is_hidden(relative))
+                    && identical_files(input, &candidate).unwrap_or(false)
+                {
+                    return Ok(Imported::Existing(relative.to_owned()));
+                }
+                counter += 1;
+                continue;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let temp = if let Some(temp) = staged.take() {
+            temp
+        } else {
+            let mut input = fs::File::open(&source)?;
+            let mut temp = tempfile::Builder::new()
+                .prefix(".grid-import-")
+                .tempfile_in(&folder)?;
+            io::copy(&mut input, &mut temp)?;
+            temp.as_file().sync_all()?;
+            temp
+        };
         match temp.persist_noclobber(&candidate) {
             Ok(_) => {
                 return candidate
@@ -514,14 +550,7 @@ fn import_file(project: &Project, source: &Path, copy: Option<&FileVisibility>) 
                     .map_err(io::Error::other);
             }
             Err(failure) if failure.error.kind() == ErrorKind::AlreadyExists => {
-                temp = failure.file;
-                let relative = candidate.strip_prefix(&root).map_err(io::Error::other)?;
-                if copy.is_none_or(|visibility| visibility.is_hidden(relative))
-                    && identical_files(temp.path(), &candidate).unwrap_or(false)
-                {
-                    return Ok(Imported::Existing(relative.to_owned()));
-                }
-                counter += 1;
+                staged = Some(failure.file);
             }
             Err(failure) => return Err(failure.error),
         }
@@ -552,7 +581,7 @@ fn identical_files(first: &Path, second: &Path) -> io::Result<bool> {
         }
         remaining -= amount as u64;
     }
-    Ok(second.read(&mut right[..1])? == 0)
+    Ok(first.read(&mut left[..1])? == 0 && second.read(&mut right[..1])? == 0)
 }
 
 #[cfg(test)]
@@ -574,7 +603,7 @@ mod tests {
             Imported::Existing("note.txt".into())
         );
         assert_eq!(
-            copy_into_project(&project, &source)?,
+            copy_into_project(&project, &source, &FileVisibility::default())?,
             Imported::Added("note (2).txt".into())
         );
         assert_eq!(

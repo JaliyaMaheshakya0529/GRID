@@ -243,7 +243,14 @@ impl Grid {
         ui.add_space(4.0);
         ui.separator();
         ui.label(design::heading(theme, "Connections", 15.0));
-        let (changed, focus) = connection_rows(ui, theme, active, id, &mut self.thumbnails);
+        let (changed, focus) = connection_rows(
+            ui,
+            theme,
+            active,
+            id,
+            &mut self.thumbnails,
+            &mut self.hovered_file,
+        );
         if changed {
             active.mark_edited(ui.ctx());
         }
@@ -265,6 +272,7 @@ fn connection_rows(
     active: &mut Active,
     id: u64,
     thumbnails: &mut super::Thumbnails,
+    hovered_file: &mut Option<u64>,
 ) -> (bool, Option<u64>) {
     let mut found = false;
     let mut changed = false;
@@ -289,6 +297,9 @@ fn connection_rows(
                         let (rect, hit) =
                             ui.allocate_exact_size(egui::vec2(46., 36.), egui::Sense::click());
                         if ui.is_rect_visible(rect) {
+                            if card.present && hit.hovered() {
+                                *hovered_file = Some(other);
+                            }
                             let texture = card
                                 .present
                                 .then(|| {
@@ -300,8 +311,7 @@ fn connection_rows(
                                 .flatten();
                             if let Some(texture) = texture {
                                 super::preview::paint(ui.painter(), rect, &texture, 1., 0.);
-                                hit.clone()
-                                    .on_hover_ui(|ui| super::preview::peek(ui, &texture));
+                                hit.clone().on_hover_text("Press Space to preview");
                             } else {
                                 design::file_symbol(ui.painter(), rect.center(), 18., theme.muted);
                             }

@@ -198,7 +198,8 @@ impl Grid {
     }
 
     pub(super) fn canvas_edit_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.search
+        if self.quick_preview.is_some()
+            || self.search
             || self.new_project.is_some()
             || self.option_search.is_some()
             || self.deletion.is_some()

@@ -1,15 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_accent;
 mod chrome;
 mod connections;
 mod deletion;
 mod design;
+mod document_preview;
 mod edit;
 mod inspector;
 mod motion;
 mod option_search;
 mod photoshop_preview;
 mod preview;
+mod quick_preview;
 use deletion::{DeleteTarget, Deletion};
 mod storage;
 mod watching;
@@ -472,6 +475,9 @@ struct Grid {
     status: String,
     imports: Vec<Receiver<ImportResult>>,
     thumbnails: Thumbnails,
+    app_accents: app_accent::AppAccents,
+    hovered_file: Option<u64>,
+    quick_preview: Option<u64>,
     surfaces: motion::Surfaces,
     startup: Option<Instant>,
 }
@@ -547,6 +553,9 @@ impl Grid {
             status: String::new(),
             imports: Vec::new(),
             thumbnails,
+            app_accents: Default::default(),
+            hovered_file: None,
+            quick_preview: None,
             surfaces: Default::default(),
             startup: Some(startup),
         };
@@ -655,6 +664,8 @@ impl Grid {
         self.search = false;
         self.list = false;
         self.thumbnails.clear_view();
+        self.quick_preview = None;
+        self.hovered_file = None;
         self.settings.active_project = project.as_ref().map(|project| project.id.clone());
         if let Some(project) = project {
             let layout_path = self
@@ -771,13 +782,20 @@ impl Grid {
             Err(mpsc::TryRecvError::Disconnected) => false,
         });
         for (project, results, point) in ready {
-            if !self.active.as_ref().is_some_and(|active| active.project.id == project) {
+            if !self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.project.id == project)
+            {
                 let layout_path = self.data.join("layouts").join(format!("{project}.json"));
                 let restored = (|| -> std::io::Result<()> {
                     let mut layout: Layout = storage::load(&layout_path)?;
                     let mut changed = false;
                     for (_, result) in &results {
-                        if let Ok(storage::Imported::Added(path) | storage::Imported::Existing(path)) = result {
+                        if let Ok(
+                            storage::Imported::Added(path) | storage::Imported::Existing(path),
+                        ) = result
+                        {
                             changed |= layout.visibility.restore_file(path);
                         }
                     }
@@ -787,7 +805,8 @@ impl Grid {
                     Ok(())
                 })();
                 if let Err(error) = restored {
-                    self.status = format!("Could not restore files in the project's canvas: {error}");
+                    self.status =
+                        format!("Could not restore files in the project's canvas: {error}");
                 }
                 continue;
             }
@@ -798,14 +817,20 @@ impl Grid {
                     Ok(storage::Imported::Existing(path)) => (path, false),
                     Ok(storage::Imported::Added(path)) => (path, true),
                     Err(error) => {
-                        details.push(format!("{}: {error}", source.file_name().unwrap_or_default().to_string_lossy()));
+                        details.push(format!(
+                            "{}: {error}",
+                            source.file_name().unwrap_or_default().to_string_lossy()
+                        ));
                         continue;
                     }
                 };
                 let active = self.active.as_mut().expect("Import project is active");
                 let full_path = active.project.root.join(&path);
                 if !full_path.is_file() {
-                    details.push(format!("{} is no longer available in the project.", path.display()));
+                    details.push(format!(
+                        "{} is no longer available in the project.",
+                        path.display()
+                    ));
                     continue;
                 }
                 let unhidden = active.layout.visibility.restore_file(&path);
@@ -830,9 +855,13 @@ impl Grid {
                 if restored || !added {
                     highlight.push(id);
                 }
-                let message = if restored && !added { "Restored to GRID:" }
-                    else if added { "Added" }
-                    else { "Already in this project:" };
+                let message = if restored && !added {
+                    "Restored to GRID:"
+                } else if added {
+                    "Added"
+                } else {
+                    "Already in this project:"
+                };
                 details.push(format!("{message} {}", path.display()));
             }
             if let Some(&first) = highlight.first() {
@@ -1029,8 +1058,12 @@ impl Grid {
                     let (row, hit) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 43.0), Sense::click());
                     let painter = ui.painter();
+                    let path = active.project.root.join(&card.path);
                     let tint = if card.present {
-                        design::asset_tint(&storage::extension(&card.path))
+                        if hit.hovered() {
+                            self.hovered_file = Some(card.id);
+                        }
+                        self.app_accents.get(&path)
                     } else {
                         theme.muted
                     };
@@ -1066,7 +1099,6 @@ impl Grid {
                         vec2(29.0, 29.0),
                     );
                     painter.rect_filled(symbol, 6, tint.gamma_multiply(0.20));
-                    let path = active.project.root.join(&card.path);
                     let tex = card
                         .present
                         .then(|| self.thumbnails.visible(path, ThumbnailSize::Compact))
@@ -1112,15 +1144,7 @@ impl Grid {
                     {
                         open = Some(active.project.root.join(&card.path));
                     }
-                    if hit
-                        .on_hover_ui(|ui| {
-                            if let Some(t) = &tex {
-                                preview::peek(ui, t);
-                            }
-                            ui.label(card.path.display().to_string());
-                        })
-                        .clicked()
-                    {
+                    if hit.on_hover_text(card.path.display().to_string()).clicked() {
                         selected = Some(card.id);
                     }
                 }
@@ -1566,7 +1590,7 @@ impl Grid {
                 }
             }
         }
-        let detailed_thumbnails = visible.len() <= 96 && zoom >= 0.46;
+        let detailed_thumbnails = visible.len() <= 44 && zoom >= 0.46;
         for (visible_index, (i, card_rect)) in visible.into_iter().enumerate() {
             let card = &mut active.layout.cards[i];
             let exporting = export_preview.is_some_and(|(id, _)| id == card.id);
@@ -1609,15 +1633,7 @@ impl Grid {
                     ui.id().with(("card", card.id)),
                     Sense::click_and_drag(),
                 )
-                .on_hover_ui_at_pointer(|ui| {
-                    if card.present && zoom < 0.8 {
-                        if let Some(t) = self.thumbnails.peek(&active.project.root.join(&card.path))
-                        {
-                            preview::peek(ui, t);
-                        }
-                    }
-                    ui.label(card.path.display().to_string());
-                });
+                .on_hover_text_at_pointer(card.path.display().to_string());
             let path = active.project.root.join(&card.path);
             let export =
                 (card.present && can_draw_detail && export_handle.is_positive()).then(|| {
@@ -1676,7 +1692,10 @@ impl Grid {
             let moving_card = exporting || response.dragged_by(egui::PointerButton::Primary);
             let ext = storage::extension(&card.path);
             let tint = if card.present {
-                design::asset_tint(&ext)
+                if interaction.hovered() {
+                    self.hovered_file = Some(card.id);
+                }
+                self.app_accents.get(&path)
             } else {
                 theme.muted
             };
@@ -1692,7 +1711,7 @@ impl Grid {
             let dragging = design::ease(ctx, response.id.with("dragging"), moving_card);
             let border = theme
                 .border
-                .lerp_to_gamma(theme.muted.gamma_multiply(0.55), hover)
+                .lerp_to_gamma(tint, 0.38 + 0.20 * hover)
                 .lerp_to_gamma(theme.accent, selection);
             let lift = hover * 1.5 + dragging * 3.0;
             painter.rect_filled(
@@ -2027,6 +2046,7 @@ impl eframe::App for Grid {
         let theme = self.theme;
         self.update_project_files(ctx);
         self.thumbnails.begin_frame(ctx);
+        self.hovered_file = None;
         self.canvas_edit_shortcuts(ctx);
         if self
             .active
@@ -2036,7 +2056,8 @@ impl eframe::App for Grid {
         {
             self.flush();
         }
-        if self.deletion.is_none()
+        if self.quick_preview.is_none()
+            && self.deletion.is_none()
             && self.new_project.is_none()
             && self.option_search.is_none()
             && self.active.is_some()
@@ -2103,6 +2124,7 @@ impl eframe::App for Grid {
         self.dialogs(ctx);
         self.option_search_dialog(ctx);
         self.delete_dialog(ctx);
+        self.show_quick_preview(ctx);
         self.thumbnails.submit();
         self.surfaces.finish(ctx);
         chrome::window_frame(ctx, self.theme, frame, caption);
@@ -2436,6 +2458,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("project");
         fs::create_dir(&root)?;
+        fs::write(root.join("notes.txt"), "original")?;
         let ctx = egui::Context::default();
         let mut grid = Grid::open(temp.path().join("data"), &ctx, Instant::now())?;
         grid.add_project(root.clone(), false, &ctx);
@@ -2462,6 +2485,55 @@ mod tests {
         assert_eq!(active.selected, Some(id));
         assert_eq!(grid.center_on, Some(id));
         assert!(grid.status.contains("Already in this project"));
+        Ok(())
+    }
+
+    #[test]
+    fn reimport_restores_hidden_files_and_recreates_missing_project_copies() -> std::io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        let imports = root.join("Imports/Unsorted");
+        fs::create_dir_all(&imports)?;
+        let source = temp.path().join("notes.txt");
+        let existing = imports.join("notes.txt");
+        let missing_source = temp.path().join("missing.txt");
+        fs::write(&source, "original")?;
+        fs::write(&existing, "original")?;
+        fs::write(&missing_source, "replacement")?;
+        let ctx = egui::Context::default();
+        let data = temp.path().join("data");
+        let mut grid = Grid::open(data.clone(), &ctx, Instant::now())?;
+        grid.add_project(root.clone(), false, &ctx);
+        let active = grid.active.as_mut().unwrap();
+        let existing_path = Path::new("Imports/Unsorted/notes.txt");
+        let missing_path = Path::new("Imports/Unsorted/missing.txt");
+        active.layout.visibility.hide("Imports/Unsorted".into());
+        active.layout.visibility.hide(missing_path.to_owned());
+        let layout_path = data
+            .join("layouts")
+            .join(format!("{}.json", active.project.id));
+        assert_eq!(
+            storage::copy_into_project(&active.project, &existing, &active.layout.visibility)?,
+            storage::Imported::Existing(existing_path.to_owned())
+        );
+        grid.import_drop(vec![source, missing_source], [20., 40.], false, &ctx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !grid.imports.is_empty() && Instant::now() < deadline {
+            grid.finish_imports(&ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(grid.imports.is_empty());
+        let active = grid.active.as_ref().unwrap();
+        assert!(active.layout.cards[active.by_path[existing_path]].present);
+        assert!(active.layout.cards[active.by_path[missing_path]].present);
+        assert_eq!(fs::read_dir(&imports)?.count(), 2);
+        assert_eq!(fs::read_to_string(root.join(missing_path))?, "replacement");
+        grid.flush();
+        let reopened: Layout = storage::load(&layout_path)?;
+        assert!(!reopened.is_hidden(existing_path));
+        assert!(!reopened.is_hidden(missing_path));
+        assert!(reopened.is_hidden(Path::new("Imports/Unsorted/still-hidden.txt")));
         Ok(())
     }
 

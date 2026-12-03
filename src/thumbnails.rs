@@ -22,26 +22,30 @@ const TEXTURE_BYTES: usize = 32 << 20;
 const TEXTURE_COUNT: usize = 4096;
 const DISK_BYTES: u64 = 512 << 20;
 const DISK_ENTRIES: usize = 32_768;
-const MAX_ENTRY_BYTES: u64 = 1 << 20;
+const MAX_ENTRY_BYTES: u64 = 5 << 20;
+const MAX_HEADER_BYTES: u64 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Size {
     Compact,
     Detailed,
+    Preview,
 }
 
 impl Size {
     fn dimensions(self) -> (u32, u32) {
         match self {
             Self::Compact => (80, 46),
-            Self::Detailed => (320, 200),
+            Self::Detailed => (480, 320),
+            Self::Preview => (1024, 768),
         }
     }
 
     fn filename(self) -> &'static str {
         match self {
-            Self::Compact => "small-v4.thumb",
-            Self::Detailed => "large-v4.thumb",
+            Self::Compact => "small-v6.thumb",
+            Self::Detailed => "large-v6.thumb",
+            Self::Preview => "preview-v6.thumb",
         }
     }
 }
@@ -171,18 +175,11 @@ impl Thumbnails {
         }
     }
 
-    pub(super) fn peek(&self, path: &Path) -> Option<&egui::TextureHandle> {
-        [Size::Detailed, Size::Compact]
-            .into_iter()
-            .find_map(|size| {
-                self.textures
-                    .get(&Key {
-                        path: path.to_owned(),
-                        size,
-                    })?
-                    .handle
-                    .as_ref()
-            })
+    pub(super) fn is_finished(&self, path: &Path, size: Size) -> bool {
+        self.textures.contains_key(&Key {
+            path: path.to_owned(),
+            size,
+        })
     }
 
     pub(super) fn visible(&mut self, path: PathBuf, size: Size) -> Option<egui::TextureHandle> {
@@ -193,20 +190,30 @@ impl Thumbnails {
                 return tex.handle.clone();
             }
         }
-        let other = Key {
-            path: key.path.clone(),
-            size: match size {
-                Size::Compact => Size::Detailed,
-                Size::Detailed => Size::Compact,
-            },
+        let fallbacks: &[Size] = match size {
+            Size::Compact => &[Size::Detailed, Size::Preview],
+            Size::Detailed => &[Size::Preview, Size::Compact],
+            Size::Preview => &[Size::Detailed, Size::Compact],
         };
-        let fallback = self.textures.get_mut(&other).and_then(|tex| {
-            tex.used = self.frame;
-            tex.handle.clone()
+        let fallback = fallbacks.iter().find_map(|&size| {
+            self.textures
+                .get_mut(&Key {
+                    path: key.path.clone(),
+                    size,
+                })
+                .and_then(|tex| {
+                    tex.used = self.frame;
+                    tex.handle.clone()
+                })
         });
         if !(self.textures.contains_key(&key) || size == Size::Compact && fallback.is_some()) {
             let urgent = self.is_urgent(&key.path);
-            if self.desired.len() < QUEUE_LIMIT {
+            if size == Size::Preview {
+                if self.desired.len() == QUEUE_LIMIT {
+                    self.desired.pop();
+                }
+                self.desired.insert(0, (key, true));
+            } else if self.desired.len() < QUEUE_LIMIT {
                 self.desired.push((key, urgent));
             } else if urgent
                 && let Some(index) = self.desired.iter().rposition(|(_, urgent)| !urgent)
@@ -460,7 +467,7 @@ impl DiskCache {
         let mut length = [0; 4];
         file.read_exact(&mut length).ok()?;
         let length = u32::from_le_bytes(length);
-        if u64::from(length) > MAX_ENTRY_BYTES {
+        if u64::from(length) > MAX_HEADER_BYTES {
             return None;
         }
         let mut header = vec![0; length as usize];

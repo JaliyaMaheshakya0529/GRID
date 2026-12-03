@@ -1203,6 +1203,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "arboard",
+ "base64",
  "drag",
  "eframe",
  "epaint_default_fonts",
@@ -1212,6 +1213,7 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "rfd",
+ "roxmltree",
  "serde",
  "serde_json",
  "tempfile",
