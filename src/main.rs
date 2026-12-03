@@ -46,6 +46,7 @@ fn main() -> eframe::Result {
     let startup = Instant::now();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
             .with_icon(design::app_icon(Theme::default()))
             .with_inner_size([1210.0, 690.0])
             .with_min_inner_size([750.0, 460.0]),
@@ -116,6 +117,7 @@ struct Active {
     dirty_at: Option<Instant>,
     arrivals: HashMap<u64, Instant>,
     camera: Option<CameraTransition>,
+    scroll_pans: bool,
 }
 
 impl Active {
@@ -143,6 +145,7 @@ impl Active {
             dirty_at: None,
             arrivals: HashMap::new(),
             camera: None,
+            scroll_pans: false,
         };
         active.reindex();
         let (sender, receiver) = mpsc::channel();
@@ -406,6 +409,54 @@ struct NewProject {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct ExportDrag {
+    card: u64,
+    press: Pos2,
+    grab_offset: Vec2,
+    moved: bool,
+}
+
+fn export_footer(bounds: Rect, canvas: Rect, zoom: f32) -> Rect {
+    let hit = bounds
+        .expand((10.0 * zoom).clamp(2.0, 8.0))
+        .intersect(canvas);
+    Rect::from_min_max(
+        pos2(hit.left(), (bounds.bottom() - 42.0 * zoom).max(hit.top())),
+        hit.max,
+    )
+}
+
+#[derive(Debug, PartialEq)]
+enum ExportStep {
+    Preview(Pos2),
+    DropOnCanvas(Pos2),
+    HandOff,
+    Cancel,
+}
+
+fn export_step(
+    window: Rect,
+    in_canvas: bool,
+    cursor: Pos2,
+    held: bool,
+    native_held: bool,
+) -> ExportStep {
+    if window.contains(cursor) {
+        if held {
+            ExportStep::Preview(cursor)
+        } else if in_canvas {
+            ExportStep::DropOnCanvas(cursor)
+        } else {
+            ExportStep::Cancel
+        }
+    } else if native_held {
+        ExportStep::HandOff
+    } else {
+        ExportStep::Cancel
+    }
+}
+
 struct Grid {
     data: PathBuf,
     theme: Theme,
@@ -414,6 +465,7 @@ struct Grid {
     settings: Settings,
     active: Option<Active>,
     sidebar: bool,
+    sidebar_width: Option<f32>,
     project_query: String,
     back_projects: Vec<Option<String>>,
     forward_projects: Vec<Option<String>>,
@@ -433,6 +485,9 @@ struct Grid {
     new_project: Option<NewProject>,
     focus_new_project: bool,
     wire_gesture: connections::WireGesture,
+    export_drag: Option<ExportDrag>,
+    export_handoff: Option<(PathBuf, u64)>,
+    export_release: Option<Pos2>,
     status: String,
     imports: Vec<Receiver<ImportResult>>,
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
@@ -485,6 +540,7 @@ impl Grid {
             settings,
             active: None,
             sidebar: true,
+            sidebar_width: None,
             project_query: String::new(),
             back_projects: Vec::new(),
             forward_projects: Vec::new(),
@@ -504,6 +560,9 @@ impl Grid {
             new_project: None,
             focus_new_project: false,
             wire_gesture: Default::default(),
+            export_drag: None,
+            export_handoff: None,
+            export_release: None,
             status: String::new(),
             imports: Vec::new(),
             thumbs: HashMap::new(),
@@ -608,6 +667,8 @@ impl Grid {
         self.active = None;
         self.center_on = None;
         self.wire_gesture.cancel();
+        self.export_drag = None;
+        self.export_handoff = None;
         self.file_query.clear();
         self.picker_import.clear();
         self.search = false;
@@ -1177,10 +1238,39 @@ impl Grid {
                 zoom = target_zoom;
             }
         }
-        let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
-        let manual_pan = background.dragged_by(egui::PointerButton::Primary);
-        let manual_zoom = scroll.abs() > 0.01 && ctx.pointer_hover_pos().is_some_and(unobstructed);
-        if manual_pan || manual_zoom {
+        let (scroll, pinch, wheel) = ctx.input(|input| {
+            let wheel = input.events.iter().rev().find_map(|event| match event {
+                egui::Event::MouseWheel {
+                    unit, modifiers, ..
+                } => Some(modifiers.shift || matches!(unit, egui::MouseWheelUnit::Point)),
+                _ => None,
+            });
+            (input.smooth_scroll_delta, input.zoom_delta(), wheel)
+        });
+        if let Some(pan) = wheel {
+            active.scroll_pans = pan || chrome::precision_scroll(frame);
+        }
+        let pan_scroll = active.scroll_pans;
+        let scroll_pan = if pan_scroll {
+            scroll
+        } else {
+            vec2(scroll.x, 0.0)
+        };
+        let wheel_zoom = if pan_scroll {
+            1.0
+        } else {
+            (scroll.y * 0.003).exp()
+        };
+        let scroll_zoom = pinch * wheel_zoom;
+        let manual_pan = background.dragged_by(egui::PointerButton::Primary)
+            || background.dragged_by(egui::PointerButton::Middle);
+        let pointer = ctx
+            .pointer_hover_pos()
+            .filter(|pos| unobstructed(*pos))
+            .filter(|_| self.export_drag.is_none());
+        let scroll_motion = pointer.is_some()
+            && (scroll_pan.length_sq() > 0.0001 || (scroll_zoom - 1.0).abs() > 0.0001);
+        if manual_pan || scroll_motion || self.export_drag.is_some() {
             active.camera = None;
         }
         if let Some(camera) = &active.camera {
@@ -1203,14 +1293,12 @@ impl Grid {
         if manual_pan {
             pan += background.drag_delta();
         }
-        if let Some(pointer) = ctx.pointer_hover_pos().filter(|pos| unobstructed(*pos)) {
-            let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
-            if scroll.abs() > 0.01 {
-                let origin = pointer - rect.min;
-                let new_zoom = (zoom * (scroll * 0.003).exp()).clamp(0.08, 2.0);
-                pan = origin - (origin - pan) * (new_zoom / zoom);
-                zoom = new_zoom;
-            }
+        if let Some(pointer) = pointer.filter(|_| scroll_motion) {
+            pan += scroll_pan;
+            let anchor = pointer - rect.min;
+            let new_zoom = (zoom * scroll_zoom).clamp(0.08, 2.0);
+            pan = anchor - (anchor - pan) * (new_zoom / zoom);
+            zoom = new_zoom;
         }
         if active.layout.pan != [pan.x, pan.y] || active.layout.zoom.unwrap_or(1.0) != zoom {
             active.layout.pan = [pan.x, pan.y];
@@ -1218,8 +1306,109 @@ impl Grid {
             active.mark_dirty(ctx);
         }
         let origin = rect.min + pan;
+        let window = ctx.viewport_rect();
+        let screen = |point: [f32; 2]| origin + Vec2::from(point) * zoom;
+        let (press, release) = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .fold((None, None), |(press, release), event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        ..
+                    } => {
+                        if *pressed {
+                            (Some(*pos), None)
+                        } else {
+                            (press, Some(*pos))
+                        }
+                    }
+                    _ => (press, release),
+                })
+        });
+        let can_export = self.export_handoff.is_none()
+            && self.deletion.is_none()
+            && self.new_project.is_none()
+            && self.option_search.is_none()
+            && !self.search;
+        if can_export && self.export_drag.is_none() && zoom >= 0.46 {
+            if let Some(press) = press.filter(|&point| unobstructed(point)) {
+                let hit = active.layout.cards.iter().rev().find_map(|card| {
+                    let bounds = Rect::from_min_size(screen(card.point), CARD_SIZE * zoom);
+                    let hit = bounds.expand((10.0 * zoom).clamp(2.0, 8.0)).intersect(rect);
+                    hit.contains(press).then_some((card, bounds))
+                });
+                if let Some((card, bounds)) = hit {
+                    if card.present && export_footer(bounds, rect, zoom).contains(press) {
+                        self.export_drag = Some(ExportDrag {
+                            card: card.id,
+                            press,
+                            grab_offset: press - bounds.min,
+                            moved: false,
+                        });
+                    }
+                }
+            }
+        }
+        let export_in_progress = self.export_drag.is_some();
+        let mut export_preview = None;
+        if let Some(mut drag) = self.export_drag.take() {
+            let cancelled = !can_export || ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            if !cancelled {
+                let cursor = release
+                    .or_else(|| native_cursor(frame, ctx.pixels_per_point()))
+                    .or_else(|| ctx.pointer_hover_pos());
+                if let Some((&index, cursor)) = active.by_id.get(&drag.card).zip(cursor) {
+                    let native_held = release.is_none() && primary_button_down();
+                    let held = release.is_none()
+                        && (native_held || ctx.input(|input| input.pointer.primary_down()));
+                    let card = &mut active.layout.cards[index];
+                    drag.moved |= cursor.distance(drag.press) > 4.0;
+                    if card.present {
+                        if !drag.moved {
+                            if held {
+                                self.export_drag = Some(drag);
+                                ctx.request_repaint_after(Duration::from_millis(12));
+                            }
+                        } else {
+                            match export_step(
+                                window,
+                                unobstructed(cursor),
+                                cursor,
+                                held,
+                                native_held,
+                            ) {
+                                ExportStep::Preview(cursor) => {
+                                    export_preview = Some((drag.card, cursor - drag.grab_offset));
+                                    self.export_drag = Some(drag);
+                                    ctx.request_repaint_after(Duration::from_millis(12));
+                                }
+                                ExportStep::DropOnCanvas(cursor) => {
+                                    card.point =
+                                        ((cursor - drag.grab_offset - origin) / zoom).into();
+                                    active.mark_dirty(ctx);
+                                }
+                                ExportStep::HandOff => {
+                                    self.export_handoff = Some((
+                                        active.project.root.join(&card.path),
+                                        ctx.cumulative_frame_nr(),
+                                    ));
+                                    ctx.request_repaint();
+                                }
+                                ExportStep::Cancel => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Move the model before painting cards or wires so they share the same frame.
-        if let Some(dragged) = ctx.dragged_id().filter(|_| ctx.current_pass_index() == 0) {
+        if let Some(dragged) = ctx
+            .dragged_id()
+            .filter(|_| !export_in_progress && ctx.current_pass_index() == 0)
+        {
             let delta = ctx.input(|input| input.pointer.delta());
             if delta != Vec2::ZERO && ctx.input(|input| input.pointer.primary_down()) {
                 if let Some(card) = active
@@ -1235,23 +1424,39 @@ impl Grid {
                 }
             }
         }
-        let screen = |point: [f32; 2]| origin + Vec2::from(point) * zoom;
-        let card_rect = |card: &Card| Rect::from_min_size(screen(card.point), CARD_SIZE * zoom);
-        let visible: Vec<_> = active
+        let card_rect = |card: &Card| {
+            let position = export_preview
+                .filter(|(id, _)| *id == card.id)
+                .map_or_else(|| screen(card.point), |(_, point)| point);
+            Rect::from_min_size(position, CARD_SIZE * zoom)
+        };
+        let mut visible: Vec<_> = active
             .layout
             .cards
             .iter()
             .enumerate()
             .filter_map(|(index, card)| {
                 let boundary = card_rect(card);
-                rect.intersects(boundary).then_some((index, boundary))
+                (rect.intersects(boundary) || export_preview.is_some_and(|(id, _)| id == card.id))
+                    .then_some((index, boundary))
             })
             .collect();
+        if let Some((id, _)) = export_preview {
+            if let Some(index) = visible
+                .iter()
+                .position(|(index, _)| active.layout.cards[*index].id == id)
+            {
+                let dragged = visible.remove(index);
+                visible.push(dragged);
+            }
+        }
         let shift = ctx.input(|input| input.modifiers.shift);
         let gestures_enabled = self.deletion.is_none()
             && self.new_project.is_none()
             && self.option_search.is_none()
-            && !self.search;
+            && !self.search
+            && self.export_drag.is_none()
+            && self.export_handoff.is_none();
         let gesture_active = if gestures_enabled && (shift || self.wire_gesture.in_progress()) {
             let events = ctx.input(|input| input.events.clone());
             let targets: Vec<_> = visible
@@ -1327,7 +1532,6 @@ impl Grid {
 
         let mut click = None;
         let mut delete_card = None;
-        let mut outbound = None;
         let mut open = None;
         let preview = self.wire_gesture.preview();
         if let Some((from, target, cursor)) = preview {
@@ -1351,7 +1555,16 @@ impl Grid {
         let mut thumbnail_budget = THUMBNAIL_CACHE_SIZE / 2;
         for (i, card_rect) in visible {
             let card = &mut active.layout.cards[i];
-            let mut card_painter = painter.clone();
+            let exporting = export_preview.is_some_and(|(id, _)| id == card.id);
+            let mut card_painter = if exporting {
+                ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("file-drag-preview"),
+                ))
+                .with_clip_rect(window)
+            } else {
+                painter.clone()
+            };
             if let Some(started) = active.arrivals.get(&card.id) {
                 let t = (started.elapsed().as_secs_f32() / 0.27).min(1.0);
                 card_painter.multiply_opacity(1.0 - 0.64 * (1.0 - t).powi(3));
@@ -1368,13 +1581,13 @@ impl Grid {
                 footer.max,
             );
             let grab_padding = (10.0 * zoom).clamp(2.0, 8.0);
-            let card_hit = card_rect.expand(grab_padding).intersect(rect);
-            let export_handle = Rect::from_min_max(
-                pos2(
-                    card_hit.left(),
-                    (footer.top() - 7.0 * zoom).max(card_hit.top()),
-                ),
-                card_hit.max,
+            let card_hit = Rect::from_min_size(screen(card.point), card_rect.size())
+                .expand(grab_padding)
+                .intersect(rect);
+            let export_handle = export_footer(
+                Rect::from_min_size(screen(card.point), card_rect.size()),
+                rect,
+                zoom,
             );
             let response = ui
                 .interact(
@@ -1396,9 +1609,6 @@ impl Grid {
                 });
             let handle_hovered = export.as_ref().is_some_and(egui::Response::hovered);
             let interaction = if let Some(export) = export {
-                if export.drag_started_by(egui::PointerButton::Primary) {
-                    outbound = Some(path.clone());
-                }
                 response.union(export)
             } else {
                 response.clone()
@@ -1406,7 +1616,7 @@ impl Grid {
             if interaction.clicked() || response.drag_started_by(egui::PointerButton::Primary) {
                 click = Some(card.id);
             }
-            if !gesture_active && !shift {
+            if !gesture_active && !shift && self.export_drag.is_none() {
                 design::context_menu(&interaction, |ui| {
                     if card.present
                         && design::menu_action(ui, theme, design::Icon::Open, "Open file")
@@ -1430,7 +1640,7 @@ impl Grid {
             if interaction.double_clicked() && card.present {
                 open = Some(path.clone());
             }
-            let moving_card = response.dragged_by(egui::PointerButton::Primary);
+            let moving_card = exporting || response.dragged_by(egui::PointerButton::Primary);
             let ext = storage::extension(&card.path);
             let tint = if card.present {
                 design::asset_tint(&ext)
@@ -1479,7 +1689,8 @@ impl Grid {
             }
             if let Some(Some(texture)) = self.thumbs.get(&path).filter(|_| card.present) {
                 let size = texture.size_vec2();
-                let frame = painter.with_clip_rect(rect.intersect(preview.shrink(2.0 * zoom)));
+                let frame = painter
+                    .with_clip_rect(painter.clip_rect().intersect(preview.shrink(2.0 * zoom)));
                 let ratio = size.x / size.y;
                 if ratio > 1.45 {
                     let scale = (preview.width() / size.x).max(preview.height() / size.y);
@@ -1634,11 +1845,6 @@ impl Grid {
         if delete_card.is_some() {
             self.deletion = delete_card;
         }
-        if let Some(path) = outbound {
-            if let Err(error) = file_drag(frame, path) {
-                self.status = error
-            }
-        }
         if self.thumbnail_worker.is_none() {
             for path in image_requests {
                 let _ = self.thumbnail(path, ctx);
@@ -1709,7 +1915,7 @@ impl Grid {
                     ui.add_space(4.0);
                     ui.label("Location (required)");
                     ui.horizontal(|ui| {
-                        if ui.button("Choose folder…").clicked() {
+                        if ui.button("Choose folder").clicked() {
                             let mut picker = rfd::FileDialog::new()
                                 .set_title("Choose where to create the project");
                             if let Some(location) = &project.location {
@@ -1764,7 +1970,36 @@ impl Grid {
 }
 
 impl eframe::App for Grid {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(pos) = self.export_release.take() {
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: raw.modifiers,
+            });
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self
+            .export_handoff
+            .as_ref()
+            .is_some_and(|(_, frame)| *frame != ctx.cumulative_frame_nr())
+        {
+            if let Some((path, _)) = self.export_handoff.take() {
+                ctx.stop_dragging();
+                if primary_button_down() {
+                    if let Err(error) = file_drag(frame, path) {
+                        self.status = error;
+                    }
+                }
+                // Windows can consume the button-up inside its modal drag loop.
+                self.export_release =
+                    native_cursor(frame, ctx.pixels_per_point()).or(ctx.pointer_latest_pos());
+                ctx.request_repaint();
+            }
+        }
         let theme = self.theme;
         if let Some(message) = self
             .active
@@ -1793,10 +2028,11 @@ impl eframe::App for Grid {
             self.search = true;
             self.focus_search = true;
         }
-        self.toolbar(ctx);
+        let caption = self.toolbar(ctx);
         self.sidebar(ctx);
         if self.list {
             self.wire_gesture.cancel();
+            self.export_drag = None;
         }
         let file_transition = design::ease(ctx, egui::Id::new("files-view-transition"), self.list);
         let view_opacity = if self.list {
@@ -1852,7 +2088,9 @@ impl eframe::App for Grid {
         self.dialogs(ctx);
         self.option_search_dialog(ctx);
         self.delete_dialog(ctx, frame);
+        chrome::window_frame(ctx, self.theme, frame, caption);
         if let Some(start) = self.startup.take() {
+            chrome::configure_window(frame, ctx.pixels_per_point());
             if let Some(report) = std::env::var_os("GRID_STARTUP_REPORT") {
                 let _ = fs::write(
                     report,
@@ -1893,6 +2131,22 @@ fn native_cursor(frame: &eframe::Frame, pixels_per_point: f32) -> Option<Pos2> {
             point.y as f32 / pixels_per_point,
         )
     })
+}
+
+fn primary_button_down() -> bool {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+        WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON},
+    };
+    // The native drag loop needs the button's current physical state.
+    unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
+            VK_LBUTTON
+        } else {
+            VK_RBUTTON
+        };
+        GetAsyncKeyState(i32::from(button)) < 0
+    }
 }
 
 fn open_file(path: &Path) -> Result<(), String> {
@@ -1940,6 +2194,33 @@ fn file_drag(frame: &eframe::Frame, path: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footer_drag_moves_inside_and_hands_off_only_when_held_outside() {
+        let window = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let inside = pos2(380.0, 220.0);
+        let outside = pos2(813.0, 220.0);
+        assert_eq!(
+            export_step(window, true, inside, true, true),
+            ExportStep::Preview(inside)
+        );
+        assert_eq!(
+            export_step(window, true, inside, false, false),
+            ExportStep::DropOnCanvas(inside)
+        );
+        assert_eq!(
+            export_step(window, false, inside, false, false),
+            ExportStep::Cancel
+        );
+        assert_eq!(
+            export_step(window, false, outside, true, true),
+            ExportStep::HandOff
+        );
+        assert_eq!(
+            export_step(window, false, outside, true, false),
+            ExportStep::Cancel
+        );
+    }
 
     #[test]
     fn connecting_twice_keeps_one_link_and_preserves_its_name() -> std::io::Result<()> {

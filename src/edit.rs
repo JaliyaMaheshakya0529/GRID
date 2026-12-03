@@ -191,6 +191,8 @@ impl Grid {
             || self.option_search.is_some()
             || self.deletion.is_some()
             || self.wire_gesture.in_progress()
+            || self.export_drag.is_some()
+            || self.export_handoff.is_some()
             || egui::Popup::is_any_open(ctx)
             || focused_editor(ctx).is_some()
         {

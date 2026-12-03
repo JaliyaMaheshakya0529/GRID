@@ -57,10 +57,10 @@ impl Deletion {
         can_recycle: bool,
         target: impl FnOnce() -> DeleteTarget,
     ) -> Option<Self> {
-        let recycle = if design::menu_action(ui, theme, design::Icon::Hide, "Remove from GRID…") {
+        let recycle = if design::menu_action(ui, theme, design::Icon::Hide, "Remove from GRID") {
             false
         } else if can_recycle
-            && design::menu_action(ui, theme, design::Icon::Trash, &format!("Delete {kind}…"))
+            && design::menu_action(ui, theme, design::Icon::Trash, &format!("Delete {kind}"))
         {
             true
         } else {

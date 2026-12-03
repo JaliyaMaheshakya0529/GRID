@@ -65,7 +65,7 @@ theme! {
         window_radius => "--window-radius": "12px", 0.0..=32.0;
         rail_width => "--rail-width": "48px", 46.0..=64.0;
         sidebar_width => "--sidebar-width": "254px", 190.0..=320.0;
-        canvas_radius => "--canvas-radius": "13px", 0.0..=24.0;
+        canvas_radius => "--canvas-radius": "0px", 0.0..=24.0;
         grid_spacing => "--grid-spacing": "23px", 14.0..=42.0;
     }
 }

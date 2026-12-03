@@ -131,11 +131,15 @@ pub enum Icon {
     Folder,
     File,
     NewFolder,
+    PlusCircle,
     More,
     Open,
     Hide,
     Trash,
     Close,
+    Minimize,
+    Maximize,
+    Restore,
 }
 
 pub fn chrome_button(
@@ -223,6 +227,11 @@ pub fn chrome_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color
                 line(&[(0.5, -0.5), (0.5, 4.5)]);
             }
         }
+        Icon::PlusCircle => {
+            painter.circle_stroke(center, 7.4 * scale, stroke);
+            line(&[(-3.4, 0.0), (3.4, 0.0)]);
+            line(&[(0.0, -3.4), (0.0, 3.4)]);
+        }
         Icon::File => {
             line(&[
                 (-6.6, -7.3),
@@ -263,8 +272,32 @@ pub fn chrome_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color
             ]);
         }
         Icon::Close => {
-            line(&[(-4.5, -4.5), (4.5, 4.5)]);
-            line(&[(4.5, -4.5), (-4.5, 4.5)]);
+            line(&[(-4.7, -4.7), (4.7, 4.7)]);
+            line(&[(4.7, -4.7), (-4.7, 4.7)]);
+        }
+        Icon::Minimize => line(&[(-4.8, 0.0), (4.8, 0.0)]),
+        Icon::Maximize => {
+            painter.rect_stroke(
+                Rect::from_min_max(point((-4.9, -4.9)), point((4.9, 4.9))),
+                1,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Restore => {
+            line(&[
+                (-2.0, -3.0),
+                (-2.0, -5.8),
+                (5.8, -5.8),
+                (5.8, 2.0),
+                (3.0, 2.0),
+            ]);
+            painter.rect_stroke(
+                Rect::from_min_max(point((-5.8, -2.5)), point((2.5, 5.8))),
+                1,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
         }
     }
 }

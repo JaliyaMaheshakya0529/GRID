@@ -1,113 +1,430 @@
-use super::{DeleteTarget, Deletion, Grid, Project, design, egui, storage, vec2};
+use super::{DeleteTarget, Deletion, Grid, Project, Theme, design, egui, storage, vec2};
 use egui::{Align, Layout, Margin, Rect, RichText, Sense, Ui, WidgetInfo, WidgetType, pos2};
 
+const FRAME_EDGE: f32 = 5.0;
+const TITLE_BAR_HEIGHT: f32 = 44.0;
+const TITLE_BAR_PADDING: f32 = 4.0;
+const WINDOW_CONTROLS_WIDTH: f32 = 138.0;
+const CAPTION_BOUNDS: *const u16 = windows_sys::w!("GridCaptionBounds");
+const TOUCHPAD_SCROLL: *const u16 = windows_sys::w!("GridTouchpadScroll");
+
+fn is_maximized(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.viewport().maximized.unwrap_or_default())
+}
+
+fn window_controls(ui: &mut Ui, theme: Theme, area: Rect, maximized: bool) {
+    use design::Icon;
+    use egui::ViewportCommand::{Close, Maximized, Minimized};
+    let (size_icon, size_label) = if maximized {
+        (Icon::Restore, "Restore window")
+    } else {
+        (Icon::Maximize, "Maximize window")
+    };
+    for (index, (icon, label, command)) in [
+        (Icon::Minimize, "Minimize window", Minimized(true)),
+        (size_icon, size_label, Maximized(!maximized)),
+        (Icon::Close, "Close window", Close),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let width = area.width() / 3.0;
+        let rect = Rect::from_min_size(
+            area.min + vec2(index as f32 * width, 0.0),
+            vec2(width, area.height()),
+        );
+        let response = ui.interact(
+            rect,
+            ui.id().with(("window-control", index)),
+            Sense::click(),
+        );
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+        let hover = design::ease(
+            ui.ctx(),
+            response.id,
+            response.hovered() || response.has_focus(),
+        );
+        let closing = matches!(icon, Icon::Close);
+        let fill = if closing {
+            egui::Color32::from_rgb(164, 43, 53)
+        } else {
+            theme.hover
+        };
+        ui.painter()
+            .rect_filled(rect, 0, fill.gamma_multiply(hover));
+        design::chrome_icon(
+            ui.painter(),
+            rect,
+            icon,
+            theme.text.lerp_to_gamma(egui::Color32::WHITE, hover),
+        );
+        if response.on_hover_text(label).clicked() {
+            ui.ctx().send_viewport_cmd(command);
+        }
+    }
+}
+
+fn resize_edge(
+    rect: Rect,
+    cursor: egui::Pos2,
+) -> Option<(egui::viewport::ResizeDirection, egui::CursorIcon)> {
+    use egui::{CursorIcon as Cursor, viewport::ResizeDirection as Edge};
+    if !rect.contains(cursor) {
+        return None;
+    }
+    let left = cursor.x < rect.left() + FRAME_EDGE;
+    let right = cursor.x > rect.right() - FRAME_EDGE;
+    let top = cursor.y < rect.top() + FRAME_EDGE;
+    let bottom = cursor.y > rect.bottom() - FRAME_EDGE;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some((Edge::NorthWest, Cursor::ResizeNwSe)),
+        (_, true, true, _) => Some((Edge::NorthEast, Cursor::ResizeNeSw)),
+        (true, _, _, true) => Some((Edge::SouthWest, Cursor::ResizeNeSw)),
+        (_, true, _, true) => Some((Edge::SouthEast, Cursor::ResizeNwSe)),
+        (true, _, _, _) => Some((Edge::West, Cursor::ResizeHorizontal)),
+        (_, true, _, _) => Some((Edge::East, Cursor::ResizeHorizontal)),
+        (_, _, true, _) => Some((Edge::North, Cursor::ResizeVertical)),
+        (_, _, _, true) => Some((Edge::South, Cursor::ResizeVertical)),
+        _ => None,
+    }
+}
+
+fn over_window_controls(rect: Rect, point: egui::Pos2) -> bool {
+    point.x >= rect.right() - WINDOW_CONTROLS_WIDTH && point.y < rect.top() + TITLE_BAR_HEIGHT
+}
+
+pub(super) fn window_frame(
+    ctx: &egui::Context,
+    theme: Theme,
+    frame: &eframe::Frame,
+    caption: Option<Rect>,
+) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{RemovePropW, SetPropW};
+
+    let rect = ctx.viewport_rect();
+    if let Ok(handle) = frame.window_handle() {
+        if let RawWindowHandle::Win32(window) = handle.as_raw() {
+            let bits = caption.map_or(0, |caption| {
+                let pixel =
+                    |x: f32| ((x - rect.left()) * ctx.pixels_per_point()).round() as u16 as usize;
+                pixel(caption.left()) | (pixel(caption.right()) << 16)
+            });
+            // The property stores coordinates as bits. The subclass never dereferences it.
+            unsafe {
+                if bits == 0 {
+                    RemovePropW(window.hwnd.get() as _, CAPTION_BOUNDS);
+                } else {
+                    SetPropW(window.hwnd.get() as _, CAPTION_BOUNDS, bits as _);
+                }
+            }
+        }
+    }
+    if is_maximized(ctx) || ctx.input(|input| input.viewport().fullscreen.unwrap_or_default()) {
+        return;
+    }
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("window-outline"),
+    ))
+    .rect_stroke(
+        rect,
+        7,
+        egui::Stroke::new(1.0_f32, theme.border),
+        egui::StrokeKind::Inside,
+    );
+    if let Some((_, cursor)) = ctx
+        .pointer_hover_pos()
+        .filter(|&point| !over_window_controls(rect, point))
+        .and_then(|point| resize_edge(rect, point))
+    {
+        ctx.set_cursor_icon(cursor);
+    }
+    let press = ctx.input(|input| {
+        input.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    });
+    if let Some((edge, _)) = press
+        .filter(|&point| !over_window_controls(rect, point))
+        .and_then(|point| resize_edge(rect, point))
+    {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(edge));
+    }
+}
+
+pub(super) fn configure_window(frame: &eframe::Frame, pixels_per_point: f32) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    let Ok(handle) = frame.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(window) = handle.as_raw() else {
+        return;
+    };
+    let preference = DWMWCP_ROUND;
+    let hwnd = window.hwnd.get() as _;
+    // The owner thread registers a stateless hook. Windows removes it at window destruction.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&preference as *const i32).cast(),
+            std::mem::size_of_val(&preference) as u32,
+        );
+        SetWindowSubclass(
+            hwnd,
+            Some(frame_hit_test),
+            1,
+            pixels_per_point.to_bits() as usize,
+        );
+    }
+}
+
+unsafe extern "system" fn frame_hit_test(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    scale_bits: usize,
+) -> isize {
+    use egui::viewport::ResizeDirection as Edge;
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::ScreenToClient,
+        UI::{
+            Input::{GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    };
+    // Hit-test synchronously before Windows starts its native resize loop.
+    unsafe {
+        if message == WM_NCHITTEST {
+            let scale = f32::from_bits(scale_bits as u32).max(1.0);
+            let mut bounds = RECT::default();
+            let packed = lparam as u32;
+            let mut cursor = POINT {
+                x: packed as u16 as i16 as i32,
+                y: (packed >> 16) as u16 as i16 as i32,
+            };
+            if GetClientRect(hwnd, &mut bounds) != 0 && ScreenToClient(hwnd, &mut cursor) != 0 {
+                let rect = Rect::from_min_max(
+                    pos2(bounds.left as f32 / scale, bounds.top as f32 / scale),
+                    pos2(bounds.right as f32 / scale, bounds.bottom as f32 / scale),
+                );
+                let point = pos2(cursor.x as f32 / scale, cursor.y as f32 / scale);
+                if IsZoomed(hwnd) == 0 && !over_window_controls(rect, point) {
+                    if let Some((edge, _)) = resize_edge(rect, point) {
+                        return match edge {
+                            Edge::North => HTTOP,
+                            Edge::South => HTBOTTOM,
+                            Edge::East => HTRIGHT,
+                            Edge::West => HTLEFT,
+                            Edge::NorthEast => HTTOPRIGHT,
+                            Edge::NorthWest => HTTOPLEFT,
+                            Edge::SouthEast => HTBOTTOMRIGHT,
+                            Edge::SouthWest => HTBOTTOMLEFT,
+                        } as isize;
+                    }
+                }
+                let packed = GetPropW(hwnd, CAPTION_BOUNDS) as usize;
+                let left = packed as u16 as i32;
+                let right = (packed >> 16) as u16 as i32;
+                if (left..right).contains(&cursor.x)
+                    && (FRAME_EDGE..TITLE_BAR_HEIGHT - TITLE_BAR_PADDING).contains(&point.y)
+                {
+                    return HTCAPTION as isize;
+                }
+            }
+        } else if message == WM_DPICHANGED {
+            let scale = (wparam as u16) as f32 / 96.0;
+            SetWindowSubclass(hwnd, Some(frame_hit_test), id, scale.to_bits() as usize);
+        } else if message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL {
+            let mut input = INPUT_MESSAGE_SOURCE::default();
+            if GetCurrentInputMessageSource(&mut input) != 0 && input.deviceType == IMDT_TOUCHPAD {
+                SetPropW(hwnd, TOUCHPAD_SCROLL, 1_usize as _);
+            } else {
+                RemovePropW(hwnd, TOUCHPAD_SCROLL);
+            }
+        } else if message == WM_NCDESTROY {
+            RemovePropW(hwnd, CAPTION_BOUNDS);
+            RemovePropW(hwnd, TOUCHPAD_SCROLL);
+            RemoveWindowSubclass(hwnd, Some(frame_hit_test), id);
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+pub(super) fn precision_scroll(frame: &eframe::Frame) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetPropW;
+    let Ok(handle) = frame.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(window) = handle.as_raw() else {
+        return false;
+    };
+    // This flag is set by the window's own native mouse-wheel messages.
+    !unsafe { GetPropW(window.hwnd.get() as _, TOUCHPAD_SCROLL) }.is_null()
+}
+
 impl Grid {
-    pub(super) fn toolbar(&mut self, ctx: &egui::Context) {
+    pub(super) fn toolbar(&mut self, ctx: &egui::Context) -> Option<Rect> {
         let theme = self.theme;
         let editor = super::edit::focused_editor(ctx);
+        let maximized = is_maximized(ctx);
+        let mut caption_bounds = None;
         egui::TopBottomPanel::top("toolbar")
             .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.panel)
-                    .inner_margin(Margin::symmetric(8, 4)),
-            )
+            .frame(egui::Frame::new().fill(theme.panel))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                    if design::chrome_button(
-                        ui,
-                        theme,
-                        design::Icon::Sidebar,
-                        "Toggle sidebar",
-                        self.sidebar,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.sidebar = !self.sidebar;
-                    }
-                    ui.add_space(5.0);
-                    if design::chrome_button(
-                        ui,
-                        theme,
-                        design::Icon::Back,
-                        "Previous project",
-                        false,
-                        !self.back_projects.is_empty(),
-                    )
-                    .clicked()
-                    {
-                        self.navigate_projects(ctx, Direction::Back);
-                    }
-                    if design::chrome_button(
-                        ui,
-                        theme,
-                        design::Icon::Forward,
-                        "Next project",
-                        false,
-                        !self.forward_projects.is_empty(),
-                    )
-                    .clicked()
-                    {
-                        self.navigate_projects(ctx, Direction::Forward);
-                    }
-                    ui.add_space(10.0);
-                    egui::MenuBar::new()
-                        .style(design::menu_style)
-                        .config(egui::containers::menu::MenuConfig::new().style(design::menu_style))
-                        .ui(ui, |ui| {
-                            ui.set_min_height(34.0);
-                            ui.menu_button("File", |ui| self.file_menu(ui));
-                            let edit = ui.menu_button("Edit", |ui| {
-                                if !self.edit_menu_open {
-                                    self.edit_text_target = editor;
-                                }
-                                self.edit_menu(ui, self.edit_text_target);
-                            });
-                            self.edit_menu_open = edit.inner.is_some();
-                            ui.menu_button("View", |ui| self.view_menu(ui));
-                            ui.menu_button("Help", |ui| {
-                                if ui.button("Search…").clicked() {
-                                    ui.close();
-                                    self.show_option_search();
-                                }
-                                ui.separator();
-                                ui.label("Find files   Ctrl+K");
-                                ui.label("Pan the canvas   Drag the background");
-                                ui.label("Zoom the canvas   Scroll");
-                                ui.label("Connect files   Shift + right-drag");
-                                ui.label("Item actions   Right-click");
-                            });
-                            if let Some(active) = &self.active {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let name = active.project.name();
-                                    ui.add(
-                                        egui::Label::new(RichText::new(name).color(theme.muted))
-                                            .truncate(),
-                                    )
-                                    .on_hover_text(active.project.root.display().to_string());
-                                });
+                let (row, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), TITLE_BAR_HEIGHT),
+                    Sense::hover(),
+                );
+                let controls = Rect::from_min_max(
+                    pos2(row.right() - WINDOW_CONTROLS_WIDTH, row.top()),
+                    row.max,
+                );
+                let nav = Rect::from_min_max(
+                    row.min + vec2(8.0, TITLE_BAR_PADDING),
+                    pos2(controls.left() - 8.0, row.bottom() - TITLE_BAR_PADDING),
+                );
+                let mut navigation = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(nav)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                navigation.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                if design::chrome_button(
+                    &mut navigation,
+                    theme,
+                    design::Icon::Sidebar,
+                    "Toggle sidebar",
+                    self.sidebar,
+                    true,
+                )
+                .clicked()
+                {
+                    self.sidebar = !self.sidebar;
+                }
+                navigation.add_space(5.0);
+                if design::chrome_button(
+                    &mut navigation,
+                    theme,
+                    design::Icon::Back,
+                    "Previous project",
+                    false,
+                    !self.back_projects.is_empty(),
+                )
+                .clicked()
+                {
+                    self.navigate_projects(ctx, Direction::Back);
+                }
+                if design::chrome_button(
+                    &mut navigation,
+                    theme,
+                    design::Icon::Forward,
+                    "Next project",
+                    false,
+                    !self.forward_projects.is_empty(),
+                )
+                .clicked()
+                {
+                    self.navigate_projects(ctx, Direction::Forward);
+                }
+                navigation.add_space(10.0);
+                egui::MenuBar::new()
+                    .style(design::menu_style)
+                    .config(egui::containers::menu::MenuConfig::new().style(design::menu_style))
+                    .ui(&mut navigation, |ui| {
+                        ui.set_min_height(34.0);
+                        ui.menu_button("File", |ui| self.file_menu(ui));
+                        let edit = ui.menu_button("Edit", |ui| {
+                            if !self.edit_menu_open {
+                                self.edit_text_target = editor;
                             }
+                            self.edit_menu(ui, self.edit_text_target);
                         });
-                });
+                        self.edit_menu_open = edit.inner.is_some();
+                        ui.menu_button("View", |ui| self.view_menu(ui));
+                        let help = ui.menu_button("Help", |ui| {
+                            if ui.button("Search…").clicked() {
+                                ui.close();
+                                self.show_option_search();
+                            }
+                            ui.separator();
+                            ui.label("Find files   Ctrl+K");
+                            ui.label("Pan   Drag the background or scroll with two fingers");
+                            ui.label("Zoom   Mouse wheel or pinch");
+                            ui.label("Connect files   Shift + right-drag");
+                            ui.label("Item actions   Right-click");
+                        });
+                        let caption = Rect::from_min_max(
+                            pos2(help.response.rect.right() + 8.0, nav.top()),
+                            nav.max,
+                        );
+                        if caption.is_positive() {
+                            caption_bounds = Some(caption);
+                            let drag = ui.interact(
+                                caption,
+                                ui.id().with("window-caption"),
+                                Sense::click_and_drag(),
+                            );
+                            if drag.double_clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                            } else if drag.drag_started_by(egui::PointerButton::Primary) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
+                            if let Some(active) = &self.active {
+                                let galley = design::fit_line(
+                                    ui.painter(),
+                                    &active.project.name(),
+                                    egui::FontId::proportional(theme.body_size),
+                                    theme.muted,
+                                    (caption.width() - 24.0).clamp(1.0, 220.0),
+                                );
+                                if caption.width() > 44.0 {
+                                    ui.painter().galley(
+                                        caption.right_center()
+                                            - vec2(galley.size().x + 5.0, galley.size().y / 2.0),
+                                        galley,
+                                        theme.muted,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                window_controls(ui, theme, controls, maximized);
             });
+        caption_bounds
     }
 
     fn file_menu(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        if ui.button("New project…").clicked() {
+        if ui.button("New project").clicked() {
             ui.close();
             self.begin_new_project();
         }
-        if ui.button("Open existing folder…").clicked() {
+        if ui.button("Open existing folder").clicked() {
             ui.close();
             self.open_project_folder(&ctx);
         }
         let active = self.active.is_some();
         ui.separator();
         if ui
-            .add_enabled(active, egui::Button::new("Import files…"))
+            .add_enabled(active, egui::Button::new("Import files"))
             .clicked()
         {
             ui.close();
@@ -191,57 +508,88 @@ impl Grid {
                     }
                 });
             });
-        if !self.sidebar {
+        let progress = design::ease(ctx, egui::Id::new("projects-sidebar-slide"), self.sidebar);
+        if progress <= 0.0 {
             return;
         }
         let max_width = (ctx.content_rect().width() - theme.rail_width - 340.0).clamp(210.0, 520.0);
-        egui::SidePanel::left("projects")
-            .resizable(true)
-            .show_separator_line(true)
-            .default_width(theme.sidebar_width)
-            .width_range(175.0..=max_width)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.panel)
-                    .inner_margin(Margin::symmetric(14, 10)),
-            )
-            .show(ctx, |ui| {
-                ui.label(design::heading(theme, "Projects", 27.0));
-                ui.add_space(13.0);
-                let (row, new_project) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 35.0), Sense::click());
-                new_project
-                    .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "New project"));
-                let hover = design::ease(
-                    ctx,
-                    new_project.id,
-                    new_project.hovered() || new_project.has_focus(),
-                );
-                ui.painter().rect_filled(
-                    row,
-                    theme.button_radius.round() as u8,
-                    theme.hover.gamma_multiply(hover),
-                );
-                let icon =
-                    Rect::from_center_size(row.left_center() + vec2(21.0, 0.0), vec2(22.0, 30.0));
-                design::chrome_icon(ui.painter(), icon, design::Icon::NewFolder, theme.text);
-                ui.painter().text(
-                    row.left_center() + vec2(41.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    "New project",
-                    egui::FontId::proportional(theme.body_size + 1.0),
-                    theme.text,
-                );
-                if new_project.clicked() {
-                    self.begin_new_project();
-                }
-                ui.add_space(16.0);
-                ui.label(RichText::new("Recents").strong().color(theme.muted));
-                if self.settings.projects.len() >= 8 || !self.project_query.is_empty() {
-                    design::text_field(ui, theme, &mut self.project_query, "Filter projects…");
-                }
-                self.recent_projects(ui);
-            });
+        let width = self
+            .sidebar_width
+            .unwrap_or(theme.sidebar_width)
+            .clamp(175.0, max_width);
+        if progress >= 1.0 {
+            let panel = egui::SidePanel::left("projects")
+                .resizable(true)
+                .show_separator_line(false)
+                .default_width(width)
+                .width_range(175.0..=max_width)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme.panel)
+                        .inner_margin(Margin::symmetric(14, 10)),
+                )
+                .show(ctx, |ui| self.project_sidebar_contents(ui));
+            self.sidebar_width = Some(panel.response.rect.width());
+        } else {
+            let slide = progress * progress * (3.0 - 2.0 * progress);
+            egui::SidePanel::left("projects-slide")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_width(width * slide)
+                .frame(egui::Frame::new().fill(theme.panel))
+                .show(ctx, |ui| {
+                    let visible = ui.max_rect();
+                    let full = Rect::from_min_max(
+                        pos2(visible.right() - width + 14.0, visible.top() + 10.0),
+                        visible.max - vec2(14.0, 10.0),
+                    );
+                    let mut moving = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(full)
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    moving.set_clip_rect(visible.intersect(ui.clip_rect()));
+                    self.project_sidebar_contents(&mut moving);
+                });
+        }
+    }
+
+    fn project_sidebar_contents(&mut self, ui: &mut Ui) {
+        let theme = self.theme;
+        let ctx = ui.ctx().clone();
+        ui.label(design::heading(theme, "Projects", 27.0));
+        ui.add_space(13.0);
+        let (row, new_project) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 35.0), Sense::click());
+        new_project.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "New project"));
+        let hover = design::ease(
+            &ctx,
+            new_project.id,
+            new_project.hovered() || new_project.has_focus(),
+        );
+        ui.painter().rect_filled(
+            row,
+            theme.button_radius.round() as u8,
+            theme.hover.gamma_multiply(hover),
+        );
+        let icon = Rect::from_center_size(row.left_center() + vec2(21.0, 0.0), vec2(22.0, 30.0));
+        design::chrome_icon(ui.painter(), icon, design::Icon::PlusCircle, theme.text);
+        ui.painter().text(
+            row.left_center() + vec2(41.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            "New project",
+            egui::FontId::proportional(theme.body_size + 1.0),
+            theme.text,
+        );
+        if new_project.clicked() {
+            self.begin_new_project();
+        }
+        ui.add_space(16.0);
+        ui.label(RichText::new("Recents").strong().color(theme.muted));
+        if self.settings.projects.len() >= 8 || !self.project_query.is_empty() {
+            design::text_field(ui, theme, &mut self.project_query, "Filter projects");
+        }
+        self.recent_projects(ui);
     }
 
     pub(super) fn pick_files_to_import(&mut self) {
@@ -431,6 +779,76 @@ enum Direction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_reflows_gradually_in_both_directions() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let mut grid = Grid::open(directory.path().to_owned(), &ctx, std::time::Instant::now())?;
+        ctx.style_mut(|style| style.animation_time = 0.15);
+        let mut frame = |time, open| {
+            grid.sidebar = open;
+            let mut left = 0.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 730.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    grid.sidebar(ctx);
+                    left = ctx.available_rect().left();
+                },
+            );
+            left
+        };
+        let expanded = frame(0.0, true);
+        let closing = (1..=4)
+            .map(|tick| frame(f64::from(tick) / 60.0, false))
+            .last()
+            .unwrap();
+        let collapsed = (5..=16)
+            .map(|tick| frame(f64::from(tick) / 60.0, false))
+            .last()
+            .unwrap();
+        let opening = (17..=20)
+            .map(|tick| frame(f64::from(tick) / 60.0, true))
+            .last()
+            .unwrap();
+        let reopened = (21..=32)
+            .map(|tick| frame(f64::from(tick) / 60.0, true))
+            .last()
+            .unwrap();
+        assert!(
+            collapsed < closing && closing < expanded,
+            "{expanded} → {closing} → {collapsed}"
+        );
+        assert!(
+            collapsed < opening && opening < reopened,
+            "{collapsed} → {opening} → {reopened}"
+        );
+        assert!((reopened - expanded).abs() < 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_frame_resizes_at_edges_and_corners_only() {
+        use egui::viewport::ResizeDirection;
+        let window = Rect::from_min_size(pos2(10.0, 30.0), vec2(750.0, 460.0));
+        let direction = |point| resize_edge(window, point).map(|(edge, _)| edge);
+        assert_eq!(
+            direction(pos2(12.0, 32.0)),
+            Some(ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            direction(pos2(758.0, 488.0)),
+            Some(ResizeDirection::SouthEast)
+        );
+        assert_eq!(direction(pos2(758.0, 50.0)), Some(ResizeDirection::East));
+        assert_eq!(direction(pos2(375.0, 488.0)), Some(ResizeDirection::South));
+        assert_eq!(direction(pos2(375.0, 53.0)), None);
+        assert_eq!(direction(pos2(9.0, 32.0)), None);
+    }
 
     #[test]
     fn navigates_recent_projects_and_discards_forward_history_on_new_selection()

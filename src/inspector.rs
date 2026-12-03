@@ -126,7 +126,7 @@ impl Grid {
                         self.status = error.to_string();
                     }
                 }
-            } else if ui.button("Locate file…").clicked() {
+            } else if ui.button("Locate file").clicked() {
                 if let Some(new) = rfd::FileDialog::new()
                     .set_directory(&active.project.root)
                     .pick_file()
