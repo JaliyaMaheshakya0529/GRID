@@ -1,0 +1,384 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, ErrorKind},
+    path::{Component, Path, PathBuf},
+};
+use walkdir::WalkDir;
+
+pub const FOLDERS: [&str; 5] = ["Images", "3D", "Design", "Archives", "Unsorted"];
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub version: u32,
+    pub workspaces: Vec<Workspace>,
+    pub active_workspace: usize,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Workspace {
+    pub root: PathBuf,
+    pub projects: Vec<Project>,
+    pub active_project: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub root: PathBuf,
+    pub managed: bool,
+}
+
+impl Project {
+    pub fn name(&self) -> String {
+        self.root
+            .file_name()
+            .unwrap_or(self.root.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    pub cards: Vec<Card>,
+    pub wires: Vec<Wire>,
+    pub next_id: u64,
+    pub pan: [f32; 2],
+    pub zoom: Option<f32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Card {
+    pub id: u64,
+    pub path: PathBuf,
+    pub point: [f32; 2],
+    #[serde(skip)]
+    pub present: bool,
+    #[serde(skip)]
+    pub search_text: String,
+}
+
+impl Card {
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn search_key(path: &Path) -> String {
+        path.to_string_lossy().to_lowercase()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Wire {
+    pub from: u64,
+    pub to: u64,
+    pub label: String,
+}
+
+pub fn matches_search(key: &str, query: &str) -> bool {
+    query.split_whitespace().all(|word| key.contains(word))
+}
+
+pub fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> io::Result<T> {
+    match fs::File::open(path) {
+        Ok(file) => serde_json::from_reader(io::BufReader::new(file)).map_err(io::Error::other),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing metadata directory"))?;
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut temporary, value).map_err(io::Error::other)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|failure| failure.error)?;
+    Ok(())
+}
+
+pub fn new_project(root: &Path, name: &str) -> io::Result<PathBuf> {
+    let name = name.trim();
+    let mut parts = Path::new(name).components();
+    if !matches!(parts.next(), Some(Component::Normal(_)))
+        || parts.next().is_some()
+        || name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+        || name.ends_with('.')
+        || name.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Enter a valid Windows folder name",
+        ));
+    }
+    let path = root.join(name);
+    fs::create_dir(&path)?;
+    for folder in FOLDERS {
+        if let Err(error) = fs::create_dir(path.join(folder)) {
+            for created in FOLDERS {
+                let _ = fs::remove_dir(path.join(created));
+            }
+            let _ = fs::remove_dir(&path);
+            return Err(error);
+        }
+    }
+    Ok(path)
+}
+
+pub fn extension(path: &Path) -> String {
+    path.extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+pub fn category(path: &Path) -> &'static str {
+    match extension(path).as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "tiff" | "tif" | "bmp" | "ico"
+        | "avif" => "Images",
+        "blend" | "fbx" | "obj" | "glb" | "gltf" | "stl" => "3D",
+        "psd" | "psb" | "ai" | "aseprite" | "xcf" | "kra" => "Design",
+        "zip" | "7z" | "rar" | "gz" | "tar" => "Archives",
+        _ => "Unsorted",
+    }
+}
+
+pub struct Scan {
+    pub files: Vec<PathBuf>,
+    pub folders: Vec<PathBuf>,
+    pub errors: usize,
+}
+
+pub fn scan(root: &Path) -> Scan {
+    let mut folders = Vec::new();
+    let mut errors = 0;
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            !entry.file_type().is_dir()
+                || !matches!(entry.file_name().to_str(), Some(".git" | "node_modules"))
+        })
+    {
+        match entry {
+            Ok(entry)
+                if entry.file_type().is_file()
+                    && !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".grid-import-") =>
+            {
+                if let Ok(path) = entry.path().strip_prefix(root) {
+                    files.push(path.to_owned());
+                }
+            }
+            Ok(entry) if entry.file_type().is_dir() => {
+                if let Ok(path) = entry.path().strip_prefix(root) {
+                    folders.push(path.to_owned());
+                }
+            }
+            Ok(_) => {}
+            Err(_) => errors += 1,
+        }
+    }
+    files.sort_unstable();
+    folders.sort_unstable();
+    Scan {
+        files,
+        folders,
+        errors,
+    }
+}
+
+pub fn import(project: &Project, source: &Path) -> io::Result<PathBuf> {
+    if !source.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Drop individual files to import them",
+        ));
+    }
+    let source = source.canonicalize()?;
+    let root = project.root.canonicalize()?;
+    if let Ok(existing) = source.strip_prefix(&root) {
+        return Ok(existing.to_owned());
+    }
+    let folder = if project.managed {
+        root.clone()
+    } else {
+        root.join("Imports")
+    };
+    let folder = folder.join(category(&source));
+    // Check every destination component before creating it. An existing link must
+    // not redirect an import beyond the project folder.
+    let relative_folder = folder.strip_prefix(&root).map_err(io::Error::other)?;
+    let mut current = root.clone();
+    for part in relative_folder {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                use std::os::windows::fs::MetadataExt;
+                const REPARSE_POINT: u32 = 0x400;
+                if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
+                    return Err(io::Error::other(
+                        "Import folder must be an ordinary directory",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if let Err(error) = fs::create_dir(&current) {
+                    if error.kind() != ErrorKind::AlreadyExists {
+                        return Err(error);
+                    }
+                    if !current.canonicalize()?.starts_with(&root) {
+                        return Err(io::Error::other("Import folder is outside the project"));
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let mut input = fs::File::open(&source)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".grid-import-")
+        .tempfile_in(&folder)?;
+    io::copy(&mut input, &mut temp)?;
+    temp.as_file().sync_all()?;
+    let original = source
+        .file_name()
+        .ok_or_else(|| io::Error::other("Missing file name"))?;
+    let stem = source.file_stem().unwrap_or(original);
+    let mut counter = 1;
+    loop {
+        let mut name = original.to_os_string();
+        if counter > 1 {
+            name = stem.to_os_string();
+            name.push(format!(" ({counter})"));
+            if let Some(ext) = source.extension() {
+                name.push(".");
+                name.push(ext);
+            }
+        }
+        let candidate = folder.join(name);
+        match temp.persist_noclobber(&candidate) {
+            Ok(_) => {
+                return candidate
+                    .strip_prefix(&root)
+                    .map(Path::to_path_buf)
+                    .map_err(io::Error::other);
+            }
+            Err(failure) if failure.error.kind() == ErrorKind::AlreadyExists => {
+                temp = failure.file;
+                counter += 1;
+            }
+            Err(failure) => return Err(failure.error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_imports_and_keeps_duplicate_names_without_moving_sources() -> io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let downloads = tempfile::tempdir()?;
+        let root = new_project(workspace.path(), "Launch")?;
+        let project = Project {
+            id: "demo".into(),
+            root,
+            managed: true,
+        };
+        for (name, folder) in [
+            ("photo.PNG", "Images"),
+            ("model.blend", "3D"),
+            ("art.psd", "Design"),
+            ("vector.ai", "Design"),
+            ("files.zip", "Archives"),
+            ("readme.md", "Unsorted"),
+        ] {
+            let source = downloads.path().join(name);
+            fs::write(&source, name)?;
+            let path = import(&project, &source)?;
+            assert_eq!(path, Path::new(folder).join(name));
+            assert_eq!(fs::read_to_string(project.root.join(path))?, name);
+            assert!(source.is_file());
+        }
+        assert_eq!(
+            import(&project, &downloads.path().join("photo.PNG"))?,
+            Path::new("Images").join("photo (2).PNG")
+        );
+        assert!(import(&project, &downloads.path().join("missing.PNG")).is_err());
+        let Scan { files, errors, .. } = scan(&project.root);
+        assert_eq!(files.len(), 7);
+        assert_eq!(errors, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_project_only_creates_import_folders_on_drop() -> io::Result<()> {
+        let project_dir = tempfile::tempdir()?;
+        let source_dir = tempfile::tempdir()?;
+        fs::create_dir(project_dir.path().join("src"))?;
+        let main = project_dir.path().join("src/main.rs");
+        fs::write(&main, "fn main() {}")?;
+        let project = Project {
+            id: "existing".into(),
+            root: project_dir.path().to_owned(),
+            managed: false,
+        };
+        let Scan { files, .. } = scan(&project.root);
+        assert_eq!(files, [Path::new("src").join("main.rs")]);
+        assert!(!project.root.join("Imports").exists());
+        assert_eq!(import(&project, &main)?, files[0]);
+        let source = source_dir.path().join("sample.png");
+        fs::write(&source, b"sample")?;
+        assert_eq!(
+            import(&project, &source)?,
+            Path::new("Imports").join("Images").join("sample.png")
+        );
+        assert_eq!(fs::read_to_string(main)?, "fn main() {}");
+        assert!(new_project(project_dir.path(), "..").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn saves_and_replaces_layout_with_relationships() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("metadata/project.json");
+        let mut layout = Layout::default();
+        save(&file, &layout)?;
+        layout.cards.push(Card {
+            id: 1,
+            path: "Images/photo.png".into(),
+            point: [12.0, 90.0],
+            present: true,
+            search_text: String::new(),
+        });
+        layout.wires.push(Wire {
+            from: 1,
+            to: 2,
+            label: "Reference".into(),
+        });
+        save(&file, &layout)?;
+        let restored: Layout = load(&file)?;
+        assert_eq!(restored.cards[0].point, [12.0, 90.0]);
+        assert_eq!(restored.wires[0].label, "Reference");
+        assert!(matches_search(
+            &Card::search_key(&restored.cards[0].path),
+            "png photo"
+        ));
+        Ok(())
+    }
+}

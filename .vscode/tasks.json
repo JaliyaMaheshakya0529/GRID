@@ -1,0 +1,35 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Run Grid. (development)",
+      "type": "process",
+      "command": "D:\\New D\\Jaliya\\Softwear\\Languages\\Rust\\cargo\\bin\\cargo.exe",
+      "args": [
+        "run",
+        "--locked",
+        "--offline"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "RUSTUP_HOME": "D:\\New D\\Jaliya\\Softwear\\Languages\\Rust\\rustup",
+          "CARGO_HOME": "D:\\New D\\Jaliya\\Softwear\\Languages\\Rust\\cargo",
+          "Path": "D:\\New D\\Jaliya\\Softwear\\Languages\\MinGW\\mingw64\\bin;D:\\New D\\Jaliya\\Softwear\\Languages\\Rust\\cargo\\bin;${env:Path}",
+          "TEMP": "${workspaceFolder}\\target",
+          "TMP": "${workspaceFolder}\\target"
+        }
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      }
+    }
+  ]
+}
