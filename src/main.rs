@@ -1,26 +1,33 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chrome;
+mod connections;
 mod deletion;
 mod design;
+mod edit;
+mod inspector;
+mod option_search;
 use deletion::{DeleteTarget, Deletion};
 mod storage;
 
-use design::{ACCENT, BG, BORDER, CARD, MUTED, PANEL, TEXT};
+mod theme;
+use theme::Theme;
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2, pos2, vec2};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
-use storage::{Card, Layout, Project, Settings, Wire, Workspace};
+use storage::{Card, Layout, Project, Settings, Wire};
 
 const CARD_SIZE: Vec2 = vec2(195.0, 112.0);
 const CELL: Vec2 = vec2(219.0, 136.0);
-const PROJECT_FILE_VERSION: u32 = 1;
+const PROJECT_FILE_VERSION: u32 = 2;
+const THUMBNAIL_CACHE_SIZE: usize = 96;
 
 type ImportResult = (String, Vec<(PathBuf, std::io::Result<PathBuf>)>, [f32; 2]);
 
@@ -39,7 +46,7 @@ fn main() -> eframe::Result {
     let startup = Instant::now();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_icon(design::app_icon())
+            .with_icon(design::app_icon(Theme::default()))
             .with_inner_size([1210.0, 690.0])
             .with_min_inner_size([750.0, 460.0]),
         ..Default::default()
@@ -98,6 +105,7 @@ struct Active {
     by_path: HashMap<PathBuf, usize>,
     by_id: HashMap<u64, usize>,
     selected: Option<u64>,
+    all_selected: bool,
     watcher: Option<RecommendedWatcher>,
     events: Option<Receiver<notify::Result<Event>>>,
     pending_scan: Option<Receiver<storage::Scan>>,
@@ -124,6 +132,7 @@ impl Active {
             by_path: HashMap::new(),
             by_id: HashMap::new(),
             selected: None,
+            all_selected: false,
             watcher: None,
             events: None,
             pending_scan: None,
@@ -186,6 +195,9 @@ impl Active {
     }
 
     fn add_file(&mut self, path: PathBuf, point: Option<[f32; 2]>) {
+        if self.layout.is_hidden(&path) {
+            return;
+        }
         if let Some(index) = self.by_path.get(&path) {
             let card = &mut self.layout.cards[*index];
             card.present = true;
@@ -241,7 +253,7 @@ impl Active {
         };
         let mut changed = false;
         for (index, path) in changes {
-            if self.by_path.contains_key(&path) {
+            if self.layout.is_hidden(&path) || self.by_path.contains_key(&path) {
                 continue;
             }
             let card = &mut self.layout.cards[index];
@@ -311,7 +323,10 @@ impl Active {
                 card.present = false;
             }
             let old_len = self.layout.cards.len();
-            self.folders = folders;
+            self.folders = folders
+                .into_iter()
+                .filter(|folder| !self.layout.is_hidden(folder))
+                .collect();
             for path in files {
                 self.add_file(path, None);
             }
@@ -331,26 +346,29 @@ impl Active {
     }
 
     fn remove_items(&mut self, relative: &Path, ctx: &egui::Context) {
-        let removed: HashSet<_> = self
-            .layout
-            .cards
-            .iter()
-            .filter(|card| card.path.starts_with(relative))
-            .map(|card| card.id)
-            .collect();
-        self.layout.cards.retain(|card| !removed.contains(&card.id));
-        self.layout
-            .wires
-            .retain(|wire| !removed.contains(&wire.from) && !removed.contains(&wire.to));
+        self.layout.remove_items(relative);
+        self.refresh_after_removal(relative, ctx);
+        self.mark_dirty(ctx);
+    }
+
+    fn refresh_after_removal(&mut self, relative: &Path, ctx: &egui::Context) {
         self.folders.retain(|folder| !folder.starts_with(relative));
-        if self.selected.is_some_and(|id| removed.contains(&id)) {
+        self.reindex();
+        self.arrivals.retain(|id, _| self.by_id.contains_key(id));
+        if self
+            .selected
+            .is_some_and(|id| !self.by_id.contains_key(&id))
+        {
             self.selected = None;
         }
-        self.reindex();
-        // Ignore any scan that started before the Shell operation completed.
+        // Ignore snapshots taken before the item was removed.
+        self.restart_scan(ctx);
+    }
+
+    fn restart_scan(&mut self, ctx: &egui::Context) {
         self.pending_scan = None;
+        self.scan_again = false;
         self.start_scan(ctx);
-        self.mark_dirty(ctx);
     }
 
     fn selected(&self) -> Option<&Card> {
@@ -359,43 +377,66 @@ impl Active {
             .map(|&i| &self.layout.cards[i])
     }
 
-    fn wire(&mut self, from: u64, to: u64, label: String, ctx: &egui::Context) {
-        if from != to && self.by_id.contains_key(&from) && self.by_id.contains_key(&to) {
-            if let Some(wire) = self
-                .layout
-                .wires
-                .iter_mut()
-                .find(|wire| wire.from == from && wire.to == to)
-            {
-                wire.label = label;
-            } else {
-                self.layout.wires.push(Wire { from, to, label });
-            }
+    fn connect(&mut self, from: u64, to: u64, ctx: &egui::Context) {
+        if from == to || !self.by_id.contains_key(&from) || !self.by_id.contains_key(&to) {
+            return;
+        }
+        if !self
+            .layout
+            .wires
+            .iter()
+            .any(|wire| wire.other(from) == Some(to))
+        {
+            self.layout.wires.push(Wire {
+                from,
+                to,
+                label: String::new(),
+            });
             self.mark_dirty(ctx);
         }
+        self.selected = Some(from);
+        self.all_selected = false;
     }
+}
+
+#[derive(Default)]
+struct NewProject {
+    name: String,
+    location: Option<PathBuf>,
+    error: Option<String>,
 }
 
 struct Grid {
     data: PathBuf,
+    theme: Theme,
+    theme_path: PathBuf,
+    theme_error: Option<String>,
     settings: Settings,
     active: Option<Active>,
     sidebar: bool,
     project_query: String,
+    back_projects: Vec<Option<String>>,
+    forward_projects: Vec<Option<String>>,
     file_query: String,
     list: bool,
     folder_view: bool,
     deletion: Option<Deletion>,
     search: bool,
     focus_search: bool,
+    option_search: Option<String>,
+    focus_option_search: bool,
+    edit_menu_open: bool,
+    edit_text_target: Option<egui::Id>,
     center_on: Option<u64>,
     picker_import: Vec<PathBuf>,
-    new_name: Option<String>,
-    wire_from: Option<u64>,
-    edit_wire: Option<(u64, u64, String)>,
+    paste_import: bool,
+    new_project: Option<NewProject>,
+    focus_new_project: bool,
+    wire_gesture: connections::WireGesture,
     status: String,
     imports: Vec<Receiver<ImportResult>>,
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    thumbnail_order: VecDeque<PathBuf>,
     thumbnail_worker: Option<(PathBuf, Receiver<Option<egui::ColorImage>>)>,
     startup: Option<Instant>,
 }
@@ -409,44 +450,122 @@ impl Grid {
             })
             .map(PathBuf::from)
             .ok_or_else(|| std::io::Error::other("Missing LOCALAPPDATA"))?;
+        Self::open(data, ctx, startup)
+    }
+
+    fn open(data: PathBuf, ctx: &egui::Context, startup: Instant) -> std::io::Result<Self> {
         let mut settings: Settings = storage::load(&data.join("settings.json"))?;
         if settings.version > PROJECT_FILE_VERSION {
             return Err(std::io::Error::other(
                 "This Grid. data was created by a newer version",
             ));
         }
+        settings.migrate_projects();
         settings.version = PROJECT_FILE_VERSION;
-        design::apply(ctx);
+        let theme_path = std::env::current_dir()
+            .ok()
+            .map(|dir| dir.join("theme.css"))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| data.join("theme.css"));
+        let (theme, theme_error) = match Theme::load(&theme_path) {
+            Ok(theme) => (theme, None),
+            Err(error) => (Theme::default(), Some(error)),
+        };
+        ctx.set_theme(egui::Theme::Dark);
+        design::apply(theme, ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(
+            design::app_icon(theme).into(),
+        )));
 
         let mut grid = Self {
             data,
+            theme,
+            theme_path,
+            theme_error,
             settings,
             active: None,
             sidebar: true,
             project_query: String::new(),
+            back_projects: Vec::new(),
+            forward_projects: Vec::new(),
             file_query: String::new(),
             list: false,
             folder_view: false,
             deletion: None,
             search: false,
             focus_search: false,
+            option_search: None,
+            focus_option_search: false,
+            edit_menu_open: false,
+            edit_text_target: None,
             center_on: None,
             picker_import: Vec::new(),
-            new_name: None,
-            wire_from: None,
-            edit_wire: None,
+            paste_import: false,
+            new_project: None,
+            focus_new_project: false,
+            wire_gesture: Default::default(),
             status: String::new(),
             imports: Vec::new(),
             thumbs: HashMap::new(),
+            thumbnail_order: VecDeque::new(),
             thumbnail_worker: None,
             startup: Some(startup),
         };
         grid.restore(ctx);
+        grid.save_settings();
         Ok(grid)
     }
 
-    fn workspace(&self) -> Option<&Workspace> {
-        self.settings.workspaces.get(self.settings.active_workspace)
+    fn theme_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Theme", |ui| {
+            if ui.button("Open theme.css").clicked() {
+                self.theme_error = self.open_theme().err();
+                if self.theme_error.is_none() {
+                    ui.close();
+                }
+            }
+            if ui.button("Reload theme").clicked() {
+                self.theme_error = self.reload_theme(ui.ctx()).err();
+                if self.theme_error.is_none() {
+                    ui.close();
+                }
+            }
+            if let Some(error) = &self.theme_error {
+                ui.colored_label(self.theme.danger, error);
+            }
+        });
+    }
+
+    fn reload_theme(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let theme = Theme::load(&self.theme_path)?;
+        self.theme = theme;
+        design::apply(theme, ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(
+            design::app_icon(theme).into(),
+        )));
+        Ok(())
+    }
+
+    fn open_theme(&self) -> Result<(), String> {
+        let create = || -> std::io::Result<()> {
+            use std::io::Write;
+            fs::create_dir_all(self.theme_path.parent().expect("theme has a directory"))?;
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&self.theme_path)
+            {
+                Ok(mut file) => file.write_all(theme::STYLESHEET.as_bytes()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(error),
+            }
+        };
+        create().map_err(|error| format!("Could not create theme.css: {error}"))?;
+        std::process::Command::new("notepad.exe")
+            .arg(&self.theme_path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("Could not open theme.css: {error}"))
     }
 
     fn save_settings(&mut self) {
@@ -473,12 +592,10 @@ impl Grid {
 
     fn restore(&mut self, ctx: &egui::Context) {
         let project = self
-            .workspace()
-            .and_then(|ws| {
-                ws.projects
-                    .iter()
-                    .find(|p| Some(&p.id) == ws.active_project.as_ref())
-            })
+            .settings
+            .projects
+            .iter()
+            .find(|p| Some(&p.id) == self.settings.active_project.as_ref())
             .cloned();
         self.switch_project(project, ctx);
     }
@@ -490,19 +607,22 @@ impl Grid {
         self.flush();
         self.active = None;
         self.center_on = None;
-        self.wire_from = None;
-        self.edit_wire = None;
+        self.wire_gesture.cancel();
         self.file_query.clear();
         self.picker_import.clear();
         self.search = false;
+        self.list = false;
         self.thumbs.clear();
+        self.thumbnail_order.clear();
         self.thumbnail_worker = None;
-        if let Some(ws) = self
-            .settings
-            .workspaces
-            .get_mut(self.settings.active_workspace)
-        {
-            ws.active_project = project.as_ref().map(|p| p.id.clone());
+        self.settings.active_project = project.as_ref().map(|project| project.id.clone());
+        if let Some(index) = project.as_ref().and_then(|project| {
+            self.settings
+                .projects
+                .iter()
+                .position(|item| item.id == project.id)
+        }) {
+            self.settings.projects[..=index].rotate_right(1);
         }
         if let Some(project) = project {
             let layout_path = self
@@ -528,74 +648,40 @@ impl Grid {
         self.save_settings();
     }
 
-    fn pick_workspace(&mut self, ctx: &egui::Context) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Choose a workspace folder")
-            .pick_folder()
-        else {
-            return;
-        };
-        self.change_workspace(path, ctx);
-    }
-
-    fn change_workspace(&mut self, root: PathBuf, ctx: &egui::Context) {
-        self.flush();
-        let index = if let Some(i) = self
-            .settings
-            .workspaces
-            .iter()
-            .position(|ws| ws.root == root)
-        {
-            i
-        } else {
-            self.settings.workspaces.push(Workspace {
-                root,
-                ..Workspace::default()
-            });
-            self.settings.workspaces.len() - 1
-        };
-        self.settings.active_workspace = index;
-        self.restore(ctx);
-        self.save_settings();
-    }
-
     fn add_project(&mut self, root: PathBuf, managed: bool, ctx: &egui::Context) {
-        let Some(ws) = self
-            .settings
-            .workspaces
-            .get_mut(self.settings.active_workspace)
-        else {
-            return;
-        };
-        let project = if let Some(project) = ws.projects.iter().find(|p| p.root == root) {
+        let project = if let Some(project) = self.settings.projects.iter().find(|p| p.root == root)
+        {
             project.clone()
         } else {
-            let existing = self
+            let project = self
                 .settings
-                .workspaces
+                .detached_projects
                 .iter()
-                .flat_map(|ws| &ws.projects)
-                .find(|p| p.root == root)
-                .cloned();
-            let project = existing.unwrap_or_else(|| {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                Project {
-                    id: format!("{}-{}", stamp.as_nanos(), std::process::id()),
-                    root,
-                    managed,
-                }
-            });
-            self.settings.workspaces[self.settings.active_workspace]
-                .projects
-                .push(project.clone());
+                .position(|project| project.root == root)
+                .map(|index| self.settings.detached_projects.remove(index))
+                .unwrap_or_else(|| {
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    Project {
+                        id: format!("{}-{}", stamp.as_nanos(), std::process::id()),
+                        root,
+                        managed,
+                    }
+                });
+            self.settings.projects.push(project.clone());
             project
         };
-        self.switch_project(Some(project), ctx);
+        self.select_project(project, ctx);
     }
 
-    fn import_drop(&mut self, paths: Vec<PathBuf>, point: [f32; 2], ctx: &egui::Context) {
+    fn import_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        point: [f32; 2],
+        copy: bool,
+        ctx: &egui::Context,
+    ) {
         let Some(active) = &self.active else { return };
         let project = active.project.clone();
         let repaint = ctx.clone();
@@ -605,7 +691,11 @@ impl Grid {
             let results = paths
                 .into_iter()
                 .map(|path| {
-                    let result = storage::import(&project, &path);
+                    let result = if copy {
+                        storage::copy_into_project(&project, &path)
+                    } else {
+                        storage::import(&project, &path)
+                    };
                     (path, result)
                 })
                 .collect();
@@ -634,6 +724,10 @@ impl Grid {
                         if let Some(active) =
                             self.active.as_mut().filter(|a| a.project.id == project)
                         {
+                            if active.layout.is_hidden(&path) {
+                                details.push(format!("{} is hidden in GRID.", path.display()));
+                                continue;
+                            }
                             let position = [
                                 point[0] + (i % 4) as f32 * CELL.x,
                                 point[1] + (i / 4) as f32 * CELL.y,
@@ -699,8 +793,8 @@ impl Grid {
     fn finish_thumbnail(&mut self, ctx: &egui::Context) {
         if let Some((path, receiver)) = &self.thumbnail_worker {
             if let Ok(result) = receiver.try_recv() {
-                if self.thumbs.len() >= 64 {
-                    if let Some(old) = self.thumbs.keys().next().cloned() {
+                if self.thumbs.len() == THUMBNAIL_CACHE_SIZE {
+                    if let Some(old) = self.thumbnail_order.pop_front() {
                         self.thumbs.remove(&old);
                     }
                 }
@@ -712,185 +806,10 @@ impl Grid {
                     )
                 });
                 self.thumbs.insert(path.clone(), texture);
+                self.thumbnail_order.push_back(path.clone());
                 self.thumbnail_worker = None;
             }
         }
-    }
-
-    fn sidebar(&mut self, ctx: &egui::Context) {
-        if !self.sidebar {
-            return;
-        }
-        egui::SidePanel::left("projects")
-            .resizable(false)
-            .exact_width(244.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(18, 19))
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                    design::logo(ui.painter(), rect, ACCENT);
-                    ui.add_space(3.0);
-                    ui.label(design::heading("Grid.", 28.0));
-                });
-                ui.add_space(24.0);
-                design::label(ui, "WORKSPACE");
-                let current = self.workspace().map(|workspace| workspace.root.clone());
-                let mut selected_root = None;
-                let name = current.as_deref().map(|path| {
-                    path.file_name()
-                        .unwrap_or(path.as_os_str())
-                        .to_string_lossy()
-                });
-                egui::ComboBox::from_id_salt("workspace_select")
-                    .width(ui.available_width() - 12.0)
-                    .truncate()
-                    .selected_text(name.as_deref().unwrap_or("Choose a folder"))
-                    .show_ui(ui, |ui| {
-                        for workspace in &self.settings.workspaces {
-                            if ui
-                                .selectable_label(
-                                    current.as_ref() == Some(&workspace.root),
-                                    workspace.root.display().to_string(),
-                                )
-                                .clicked()
-                            {
-                                selected_root = Some(workspace.root.clone());
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("Choose a folder…").clicked() {
-                            selected_root = rfd::FileDialog::new()
-                                .set_title("Choose a workspace folder")
-                                .pick_folder();
-                        }
-                    });
-                if let Some(root) = selected_root {
-                    self.change_workspace(root, ctx);
-                }
-
-                ui.add_space(19.0);
-                ui.separator();
-                ui.add_space(11.0);
-                ui.horizontal(|ui| {
-                    design::label(ui, "PROJECTS");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                self.workspace().is_some(),
-                                egui::Button::new("+").min_size(vec2(28.0, 27.0)),
-                            )
-                            .on_hover_text("New project")
-                            .clicked()
-                        {
-                            self.new_name = Some(String::new());
-                        }
-                    });
-                });
-                if self.workspace().is_some() {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.project_query)
-                            .hint_text("Find a project…")
-                            .margin(vec2(10.0, 7.0))
-                            .desired_width(f32::INFINITY),
-                    );
-                }
-
-                let mut selected = None;
-                let mut deletion = None;
-                let query = self.project_query.to_lowercase();
-                let list_height = (ui.available_height() - 51.0).max(42.0);
-                egui::ScrollArea::vertical()
-                    .max_height(list_height)
-                    .show(ui, |ui| {
-                        if let Some(workspace) = self.workspace() {
-                            for project in &workspace.projects {
-                                let name = project.name();
-                                if !storage::matches_search(&name.to_lowercase(), &query) {
-                                    continue;
-                                }
-                                let current =
-                                    workspace.active_project.as_ref() == Some(&project.id);
-                                let (row, hit) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), 39.0),
-                                    Sense::click(),
-                                );
-                                let painter = ui.painter();
-                                let hover = design::ease(ctx, hit.id.with("hover"), hit.hovered());
-                                let selection =
-                                    design::ease(ctx, hit.id.with("selection"), current);
-                                painter.rect_filled(
-                                    row,
-                                    7,
-                                    CARD.gamma_multiply(hover)
-                                        .lerp_to_gamma(Color32::from_rgb(45, 49, 37), selection),
-                                );
-                                if current {
-                                    painter.rect_filled(
-                                        Rect::from_center_size(
-                                            row.left_center() + vec2(2.0, 0.0),
-                                            vec2(3.0, 19.0),
-                                        ),
-                                        2,
-                                        ACCENT,
-                                    );
-                                }
-                                design::file_symbol(
-                                    painter,
-                                    row.left_center() + vec2(17.0, 0.0),
-                                    14.0,
-                                    if current { ACCENT } else { MUTED },
-                                );
-                                let galley = design::fit_line(
-                                    painter,
-                                    &name,
-                                    design::display_font(13.5),
-                                    if current { ACCENT } else { TEXT },
-                                    row.width() - 42.0,
-                                );
-                                painter.galley(
-                                    pos2(row.left() + 34.0, row.center().y - galley.size().y / 2.0),
-                                    galley,
-                                    TEXT,
-                                );
-                                hit.context_menu(|ui| {
-                                    if ui.add(design::danger("Delete project…")).clicked() {
-                                        deletion = Some(DeleteTarget::Project(project.clone()));
-                                        ui.close();
-                                    }
-                                });
-                                if hit
-                                    .on_hover_text(project.root.display().to_string())
-                                    .clicked()
-                                {
-                                    selected = Some(project.clone());
-                                }
-                            }
-                        }
-                    });
-                if let Some(target) = deletion {
-                    self.deletion = Some(Deletion::new(target));
-                }
-                if let Some(project) = selected {
-                    self.switch_project(Some(project), ctx);
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    if ui
-                        .add_enabled(
-                            self.workspace().is_some(),
-                            egui::Button::new("Open existing folder…")
-                                .min_size(vec2(ui.available_width(), 34.0)),
-                        )
-                        .clicked()
-                    {
-                        self.open_project_folder(ctx);
-                    }
-                });
-            });
     }
 
     fn open_project_folder(&mut self, ctx: &egui::Context) {
@@ -902,258 +821,10 @@ impl Grid {
         }
     }
 
-    fn toolbar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar")
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(18, 12))
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let toggle = if self.sidebar {
-                        "Hide projects"
-                    } else {
-                        "Show projects"
-                    };
-                    if ui.button("☰").on_hover_text(toggle).clicked() {
-                        self.sidebar = !self.sidebar;
-                    }
-                    let Some(active) = &mut self.active else {
-                        ui.label(design::heading("Projects", 20.0));
-                        return;
-                    };
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(design::primary("+  Import"))
-                            .on_hover_text("Copy files into this project and sort them by type")
-                            .clicked()
-                        {
-                            if let Some(paths) = rfd::FileDialog::new()
-                                .set_title("Import project files")
-                                .pick_files()
-                            {
-                                self.list = false;
-                                self.picker_import = paths;
-                            }
-                        }
-                        let search = if ui.available_width() > 480.0 {
-                            "Find files   Ctrl+K"
-                        } else {
-                            "Find"
-                        };
-                        if ui
-                            .button(search)
-                            .on_hover_text("Find files · Ctrl+K")
-                            .clicked()
-                        {
-                            self.search = true;
-                            self.focus_search = true;
-                        }
-                        ui.menu_button("More", |ui| {
-                            if ui.button("Refresh files").clicked() {
-                                self.thumbs.clear();
-                                active.start_scan(ctx);
-                                ui.close();
-                            }
-                            if ui.add(design::danger("Delete project…")).clicked() {
-                                self.deletion = Some(Deletion::new(DeleteTarget::Project(
-                                    active.project.clone(),
-                                )));
-                                ui.close();
-                            }
-                            if ui.button("Reset canvas view").clicked() {
-                                active.layout.pan = [0.0, 0.0];
-                                active.layout.zoom = None;
-                                active.camera = None;
-                                active.mark_dirty(ctx);
-                                ui.close();
-                            }
-                        })
-                        .response
-                        .on_hover_text("Project actions");
-                        ui.selectable_value(&mut self.list, true, "Files");
-                        ui.selectable_value(&mut self.list, false, "Canvas");
-                        let name = active.project.name();
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(design::heading(name, 20.0)).truncate())
-                                .on_hover_text(active.project.root.display().to_string());
-                        });
-                    });
-                });
-            });
-    }
-
-    fn details(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("details")
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(16, 9))
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
-            .show(ctx, |ui| {
-                if let Some(active) = &mut self.active {
-                    if let Some(card) = active.selected() {
-                        let path = active.project.root.join(&card.path);
-                        let id = card.id;
-                        let relative = card.path.clone();
-                        let can_open = card.present;
-                        let name = card.name();
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [ui.available_width().min(230.0).max(50.0), 30.0],
-                                egui::Label::new(design::heading(name, 14.0)).truncate(),
-                            )
-                            .on_hover_text(path.display().to_string());
-                            if ui
-                                .add_enabled(can_open, egui::Button::new("Open"))
-                                .clicked()
-                            {
-                                if let Err(error) = open_file(&path) {
-                                    self.status = error
-                                }
-                            }
-                            if ui
-                                .add_enabled(can_open, egui::Button::new("Show in Explorer"))
-                                .clicked()
-                            {
-                                if let Err(error) = std::process::Command::new("explorer.exe")
-                                    .arg(format!("/select,{}", path.display()))
-                                    .spawn()
-                                {
-                                    self.status = error.to_string();
-                                }
-                            }
-                            if !can_open && ui.button("Locate file").clicked() {
-                                if let Some(new) = rfd::FileDialog::new()
-                                    .set_directory(&active.project.root)
-                                    .pick_file()
-                                {
-                                    match new.strip_prefix(&active.project.root) {
-                                        Ok(relative) if !active.by_path.contains_key(relative) => {
-                                            let index = active.by_id[&id];
-                                            active.layout.cards[index].path = relative.to_owned();
-                                            active.layout.cards[index].search_text =
-                                                Card::search_key(relative);
-                                            active.layout.cards[index].present = true;
-                                            active.reindex();
-                                            active.mark_dirty(ctx);
-                                        }
-                                        Ok(relative)
-                                            if active.by_path.get(relative)
-                                                == active.by_id.get(&id) =>
-                                        {
-                                            active.start_scan(ctx);
-                                        }
-                                        Ok(relative) => {
-                                            let replaced =
-                                                active.layout.cards[active.by_path[relative]].id;
-                                            active.layout.cards.retain(|card| card.id != replaced);
-                                            active.reindex();
-                                            let card = &mut active.layout.cards[active.by_id[&id]];
-                                            card.path = relative.to_owned();
-                                            card.search_text = Card::search_key(relative);
-                                            card.present = true;
-                                            for wire in &mut active.layout.wires {
-                                                if wire.from == replaced {
-                                                    wire.from = id;
-                                                }
-                                                if wire.to == replaced {
-                                                    wire.to = id;
-                                                }
-                                            }
-                                            let mut pairs = HashSet::new();
-                                            active.layout.wires.retain(|wire| {
-                                                wire.from != wire.to
-                                                    && pairs.insert((wire.from, wire.to))
-                                            });
-                                            active.reindex();
-                                            active.mark_dirty(ctx);
-                                        }
-                                        Err(_) => {
-                                            self.status =
-                                                "Choose a replacement inside this project folder."
-                                                    .into()
-                                        }
-                                    }
-                                }
-                            }
-                            if self.list && ui.button("Show on canvas").clicked() {
-                                self.center_on = Some(id);
-                                self.list = false;
-                            }
-                            if ui.button("Connect file").clicked() {
-                                self.wire_from = Some(id);
-                                self.status = "Select another card to connect it.".into();
-                            }
-                            if can_open && ui.add(design::danger("Delete file…")).clicked() {
-                                self.deletion = Some(Deletion::new(DeleteTarget::Item {
-                                    project: active.project.clone(),
-                                    path: relative,
-                                    folder: false,
-                                }));
-                            }
-                            if self.wire_from.is_some() && ui.button("Cancel connection").clicked()
-                            {
-                                self.wire_from = None;
-                                self.status.clear();
-                            }
-                        });
-                        let selected = id;
-                        ui.horizontal_wrapped(|ui| {
-                            for wire in active
-                                .layout
-                                .wires
-                                .iter()
-                                .filter(|wire| wire.from == selected || wire.to == selected)
-                                .take(12)
-                            {
-                                let other = if wire.from == selected {
-                                    wire.to
-                                } else {
-                                    wire.from
-                                };
-                                if let Some(&index) = active.by_id.get(&other) {
-                                    let other_name = active.layout.cards[index].name();
-                                    if ui
-                                        .small_button(format!("{} · {other_name}", wire.label))
-                                        .on_hover_text("Edit connection")
-                                        .clicked()
-                                    {
-                                        self.edit_wire =
-                                            Some((wire.from, wire.to, wire.label.clone()));
-                                    }
-                                }
-                            }
-                        });
-                    } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} files",
-                                active.layout.cards.iter().filter(|c| c.present).count()
-                            ))
-                            .color(MUTED),
-                        );
-                    }
-                }
-                if !self.status.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(&self.status).color(MUTED)).truncate())
-                        .on_hover_text(&self.status);
-                }
-            });
-    }
-
     fn select_card(&mut self, id: u64, focus: bool) {
         if let Some(active) = &mut self.active {
-            if let Some(from) = self.wire_from.filter(|&from| from != id) {
-                self.edit_wire = Some((from, id, "Related to".into()));
-                self.wire_from = None;
-                self.status.clear();
-            }
             active.selected = Some(id);
+            active.all_selected = false;
             if focus {
                 self.list = false;
                 self.center_on = Some(id);
@@ -1162,6 +833,7 @@ impl Grid {
     }
 
     fn folder_rows(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme;
         let Some(active) = &self.active else {
             return;
         };
@@ -1178,7 +850,7 @@ impl Grid {
                 } else {
                     "No matching folders."
                 })
-                .color(MUTED),
+                .color(theme.muted),
             );
             return;
         }
@@ -1190,56 +862,88 @@ impl Grid {
                 for index in rows {
                     let path = paths[index];
                     let absolute = active.project.root.join(path);
-                    let row = ui
-                        .horizontal(|ui| {
-                            let width = (ui.available_width() - 100.0).max(40.0);
-                            let label = ui
-                                .add_sized(
-                                    [width, 40.0],
-                                    egui::Label::new(path.display().to_string())
-                                        .truncate()
-                                        .sense(Sense::click()),
-                                )
-                                .on_hover_text(path.display().to_string());
-                            if label.double_clicked() {
-                                if let Err(error) = open_file(&absolute) {
-                                    self.status = error;
-                                }
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.button("Delete…").clicked() {
-                                        deletion = Some(path.clone());
-                                    }
-                                },
-                            );
-                        })
-                        .response;
-                    row.context_menu(|ui| {
-                        if ui.button("Open in Explorer").clicked() {
+                    let folder_target = || DeleteTarget::Item {
+                        project: active.project.clone(),
+                        path: path.clone(),
+                        folder: true,
+                    };
+                    let (_, row) = ui.allocate_space(vec2(ui.available_width(), 40.0));
+                    let row_id = ui.id().with(path);
+                    let dots_rect = Rect::from_center_size(
+                        row.right_center() - vec2(18.0, 0.0),
+                        Vec2::splat(32.0),
+                    );
+                    let label_rect =
+                        Rect::from_min_max(row.min, pos2(dots_rect.left(), row.bottom()));
+                    let hit = ui.interact(label_rect, row_id, Sense::click());
+                    let dots = ui.interact(dots_rect, row_id.with("actions"), Sense::click());
+                    let name = path.display().to_string();
+                    hit.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name)
+                    });
+                    dots.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Folder actions")
+                    });
+                    let hover = design::ease(
+                        ui.ctx(),
+                        row_id.with("hover"),
+                        hit.hovered() || dots.hovered() || hit.has_focus(),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        row,
+                        theme.button_radius.round() as u8,
+                        theme.hover.gamma_multiply(hover * 0.6),
+                    );
+                    let icon = Rect::from_center_size(
+                        row.left_center() + vec2(17.0, 0.0),
+                        Vec2::splat(20.0),
+                    );
+                    design::chrome_icon(painter, icon, design::Icon::Folder, theme.muted);
+                    let galley = design::fit_line(
+                        painter,
+                        &name,
+                        egui::FontId::proportional(theme.body_size),
+                        theme.text,
+                        label_rect.width() - 45.0,
+                    );
+                    painter.galley(
+                        row.left_center() + vec2(35.0, -galley.size().y / 2.0),
+                        galley,
+                        theme.text,
+                    );
+                    design::paint_chrome_button(ui, theme, design::Icon::More, &dots, false, true);
+                    let dots = dots.on_hover_text("Folder actions");
+                    let hit = hit.on_hover_text(&name);
+                    if hit.double_clicked() {
+                        if let Err(error) = open_file(&absolute) {
+                            self.status = error;
+                        }
+                    }
+                    let mut folder_menu = |ui: &mut egui::Ui| {
+                        if design::menu_action(ui, theme, design::Icon::Open, "Open in Explorer") {
                             if let Err(error) = open_file(&absolute) {
                                 self.status = error;
                             }
-                            ui.close();
                         }
-                        if ui.add(design::danger("Delete folder…")).clicked() {
-                            deletion = Some(path.clone());
-                            ui.close();
+                        ui.separator();
+                        if let Some(action) =
+                            Deletion::menu(ui, theme, "folder", true, folder_target)
+                        {
+                            deletion = Some(action);
                         }
-                    });
+                    };
+                    design::context_menu(&hit, &mut folder_menu);
+                    design::button_menu(&dots, folder_menu);
                 }
             });
-        if let Some(path) = deletion {
-            self.deletion = Some(Deletion::new(DeleteTarget::Item {
-                project: active.project.clone(),
-                path,
-                folder: true,
-            }));
+        if deletion.is_some() {
+            self.deletion = deletion;
         }
     }
 
     fn results(&mut self, ui: &mut egui::Ui, focus: bool) {
+        let theme = self.theme;
         let Some(active) = &self.active else {
             return;
         };
@@ -1258,7 +962,7 @@ impl Grid {
                 } else {
                     "No matching files."
                 })
-                .color(MUTED),
+                .color(theme.muted),
             );
             return;
         }
@@ -1278,23 +982,32 @@ impl Grid {
                     let tint = if card.present {
                         design::asset_tint(&storage::extension(&card.path))
                     } else {
-                        MUTED
+                        theme.muted
                     };
                     let highlight = design::ease(
                         ui.ctx(),
                         hit.id.with("hover"),
-                        hit.hovered() || active.selected == Some(card.id),
+                        hit.hovered() || active.all_selected || active.selected == Some(card.id),
                     );
-                    painter.rect_filled(row, 7, CARD.gamma_multiply(highlight));
-                    if card.present && !focus {
-                        hit.context_menu(|ui| {
-                            if ui.add(design::danger("Delete file…")).clicked() {
-                                deletion = Some(DeleteTarget::Item {
-                                    project: active.project.clone(),
-                                    path: card.path.clone(),
-                                    folder: false,
-                                });
-                                ui.close();
+                    painter.rect_filled(row, 7, theme.card.gamma_multiply(highlight));
+                    if !focus {
+                        design::context_menu(&hit, |ui| {
+                            if card.present {
+                                if design::menu_action(ui, theme, design::Icon::Open, "Open file") {
+                                    open = Some(active.project.root.join(&card.path));
+                                }
+                                ui.separator();
+                            }
+                            if let Some(action) =
+                                Deletion::menu(ui, theme, "file", card.present, || {
+                                    DeleteTarget::Item {
+                                        project: active.project.clone(),
+                                        path: card.path.clone(),
+                                        folder: false,
+                                    }
+                                })
+                            {
+                                deletion = Some(action);
                             }
                         });
                     }
@@ -1309,7 +1022,7 @@ impl Grid {
                         painter,
                         &card.name(),
                         design::display_font(13.5),
-                        TEXT,
+                        theme.text,
                         width,
                     );
                     let path = card
@@ -1327,11 +1040,11 @@ impl Grid {
                         painter,
                         &path,
                         egui::FontId::proportional(11.0),
-                        MUTED,
+                        theme.muted,
                         width,
                     );
-                    painter.galley(row.left_top() + vec2(42.0, 4.0), name, TEXT);
-                    painter.galley(row.left_top() + vec2(42.0, 24.0), parent, MUTED);
+                    painter.galley(row.left_top() + vec2(42.0, 4.0), name, theme.text);
+                    painter.galley(row.left_top() + vec2(42.0, 24.0), parent, theme.muted);
                     if !focus && hit.double_clicked() && card.present {
                         open = Some(active.project.root.join(&card.path));
                     }
@@ -1340,8 +1053,8 @@ impl Grid {
                     }
                 }
             });
-        if let Some(target) = deletion {
-            self.deletion = Some(Deletion::new(target));
+        if deletion.is_some() {
+            self.deletion = deletion;
         }
         if let Some(id) = selected {
             self.select_card(id, focus);
@@ -1354,12 +1067,12 @@ impl Grid {
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame: &eframe::Frame) {
+        let theme = self.theme;
         let rect = ui.max_rect();
         let background = ui
             .interact(rect, ui.id().with("canvas_drag"), Sense::click_and_drag())
             .on_hover_cursor(egui::CursorIcon::Grab);
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, BG);
         let Some(active) = &mut self.active else {
             return;
         };
@@ -1370,8 +1083,19 @@ impl Grid {
             .center_on
             .take()
             .and_then(|id| active.by_id.get(&id).copied());
-        if background.clicked() && self.wire_from.is_none() {
+        if background.clicked() {
             active.selected = None;
+            active.all_selected = false;
+        }
+        let unobstructed = |point| {
+            rect.contains(point)
+                && ctx
+                    .layer_id_at(point)
+                    .is_none_or(|layer| layer == ui.layer_id())
+        };
+        let mut working_view = rect;
+        if active.selected().is_some() {
+            working_view.max.x -= inspector::width(rect) + 2.0 * inspector::GUTTER;
         }
         let zoom_controls =
             Rect::from_min_size(rect.right_bottom() - vec2(204.0, 54.0), vec2(188.0, 38.0));
@@ -1382,9 +1106,9 @@ impl Grid {
             .fixed_pos(zoom_controls.min)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(PANEL)
+                    .fill(theme.panel)
                     .corner_radius(8)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme.border))
                     .inner_margin(egui::Margin::symmetric(5, 3))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1414,7 +1138,7 @@ impl Grid {
         let mut target_zoom = zoom;
         if let Some(index) = focus {
             let point = Vec2::from(active.layout.cards[index].point);
-            target_pan = rect.center() - rect.min - (point + CARD_SIZE / 2.0) * zoom;
+            target_pan = working_view.center() - rect.min - (point + CARD_SIZE / 2.0) * zoom;
         }
         if fit && !active.layout.cards.is_empty() {
             let bounds = active
@@ -1427,11 +1151,11 @@ impl Grid {
                         CARD_SIZE,
                     ))
                 });
-            let usable = (rect.size() - vec2(96.0, 110.0)).max(Vec2::splat(1.0));
+            let usable = (working_view.size() - vec2(72.0, 100.0)).max(Vec2::splat(1.0));
             target_zoom = (usable.x / bounds.width())
                 .min(usable.y / bounds.height())
                 .clamp(0.08, 1.0);
-            target_pan = rect.center() - rect.min - bounds.center().to_vec2() * target_zoom;
+            target_pan = working_view.center() - rect.min - bounds.center().to_vec2() * target_zoom;
         } else if scale != 1.0 {
             let center = rect.center() - rect.min;
             let new_zoom = (zoom * scale).clamp(0.08, 2.0);
@@ -1454,11 +1178,8 @@ impl Grid {
             }
         }
         let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
-        let manual_pan = background.dragged();
-        let manual_zoom = scroll.abs() > 0.01
-            && ctx
-                .pointer_hover_pos()
-                .is_some_and(|point| rect.contains(point));
+        let manual_pan = background.dragged_by(egui::PointerButton::Primary);
+        let manual_zoom = scroll.abs() > 0.01 && ctx.pointer_hover_pos().is_some_and(unobstructed);
         if manual_pan || manual_zoom {
             active.camera = None;
         }
@@ -1479,10 +1200,10 @@ impl Grid {
         if !active.arrivals.is_empty() {
             ctx.request_repaint();
         }
-        if background.dragged() {
+        if manual_pan {
             pan += background.drag_delta();
         }
-        if let Some(pointer) = ctx.pointer_hover_pos().filter(|pos| rect.contains(*pos)) {
+        if let Some(pointer) = ctx.pointer_hover_pos().filter(|pos| unobstructed(*pos)) {
             let scroll = ctx.input(|input| input.smooth_scroll_delta.y);
             if scroll.abs() > 0.01 {
                 let origin = pointer - rect.min;
@@ -1497,39 +1218,70 @@ impl Grid {
             active.mark_dirty(ctx);
         }
         let origin = rect.min + pan;
-        let screen = |point: [f32; 2]| origin + Vec2::from(point) * zoom;
-        let step = 30.0 * zoom.max(0.66);
-        let mut x = rect.left() + pan.x.rem_euclid(step);
-        while x < rect.right() {
-            let mut y = rect.top() + pan.y.rem_euclid(step);
-            while y < rect.bottom() {
-                painter.circle_filled(pos2(x, y), 0.8, Color32::from_rgb(49, 50, 55));
-                y += step;
+        // Move the model before painting cards or wires so they share the same frame.
+        if let Some(dragged) = ctx.dragged_id().filter(|_| ctx.current_pass_index() == 0) {
+            let delta = ctx.input(|input| input.pointer.delta());
+            if delta != Vec2::ZERO && ctx.input(|input| input.pointer.primary_down()) {
+                if let Some(card) = active
+                    .layout
+                    .cards
+                    .iter_mut()
+                    .find(|card| ui.id().with(("card", card.id)) == dragged)
+                {
+                    let point = Vec2::from(card.point) + delta / zoom;
+                    card.point = point.into();
+                    active.camera = None;
+                    active.mark_dirty(ctx);
+                }
             }
-            x += step;
         }
+        let screen = |point: [f32; 2]| origin + Vec2::from(point) * zoom;
+        let card_rect = |card: &Card| Rect::from_min_size(screen(card.point), CARD_SIZE * zoom);
+        let visible: Vec<_> = active
+            .layout
+            .cards
+            .iter()
+            .enumerate()
+            .filter_map(|(index, card)| {
+                let boundary = card_rect(card);
+                rect.intersects(boundary).then_some((index, boundary))
+            })
+            .collect();
+        let shift = ctx.input(|input| input.modifiers.shift);
+        let gestures_enabled = self.deletion.is_none()
+            && self.new_project.is_none()
+            && self.option_search.is_none()
+            && !self.search;
+        let gesture_active = if gestures_enabled && (shift || self.wire_gesture.in_progress()) {
+            let events = ctx.input(|input| input.events.clone());
+            let targets: Vec<_> = visible
+                .iter()
+                .filter_map(|(index, bounds)| {
+                    let card = &active.layout.cards[*index];
+                    card.present.then_some((card.id, *bounds))
+                })
+                .collect();
+            let (handled, connected) = self.wire_gesture.update(&events, &targets, unobstructed);
+            if let Some((from, to)) = connected {
+                active.connect(from, to, ctx);
+                self.status.clear();
+            }
+            handled
+        } else {
+            self.wire_gesture.cancel();
+            false
+        };
+        design::canvas_background(theme, &painter, rect, pan, zoom);
         for wire in &active.layout.wires {
             let Some((&from, &to)) = active.by_id.get(&wire.from).zip(active.by_id.get(&wire.to))
             else {
                 continue;
             };
-            let from_point = screen(active.layout.cards[from].point);
-            let to_point = screen(active.layout.cards[to].point);
-            let direction = if from_point.x <= to_point.x {
-                1.0
-            } else {
-                -1.0
-            };
-            let start = from_point
-                + vec2(
-                    if direction > 0.0 { CARD_SIZE.x } else { 0.0 },
-                    CARD_SIZE.y / 2.0,
-                ) * zoom;
-            let end = to_point
-                + vec2(
-                    if direction > 0.0 { 0.0 } else { CARD_SIZE.x },
-                    CARD_SIZE.y / 2.0,
-                ) * zoom;
+            let points = connections::curve(
+                card_rect(&active.layout.cards[from]),
+                card_rect(&active.layout.cards[to]),
+            );
+            let [start, _, _, end] = points;
             if !rect.intersects(Rect::from_two_pos(start, end).expand(100.0)) {
                 continue;
             }
@@ -1537,13 +1289,12 @@ impl Grid {
                 .selected
                 .is_some_and(|id| id == wire.from || id == wire.to);
             let color = if highlighted {
-                ACCENT
+                theme.accent
             } else {
-                Color32::from_rgb(103, 111, 92)
+                theme.wire
             };
-            let bend = ((start.x - end.x).abs() * 0.43).clamp(23.0, 125.0) * direction;
             painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-                [start, start + vec2(bend, 0.0), end - vec2(bend, 0.0), end],
+                points,
                 false,
                 Color32::TRANSPARENT,
                 Stroke::new(if highlighted { 1.7_f32 } else { 1.1_f32 }, color),
@@ -1553,12 +1304,12 @@ impl Grid {
                     painter.circle_filled(anchor, 2.7, color);
                 }
             }
-            if highlighted && zoom > 0.52 {
+            if highlighted && zoom > 0.52 && !wire.label.trim().is_empty() {
                 let galley = design::fit_line(
                     &painter,
-                    &wire.label,
+                    wire.label.trim(),
                     egui::FontId::proportional(12.0),
-                    ACCENT,
+                    theme.accent,
                     154.0,
                 );
                 let label =
@@ -1566,11 +1317,11 @@ impl Grid {
                 painter.rect(
                     label,
                     6,
-                    PANEL,
-                    Stroke::new(1.0_f32, BORDER),
+                    theme.panel,
+                    Stroke::new(1.0_f32, theme.border),
                     egui::StrokeKind::Inside,
                 );
-                painter.galley(label.center() - galley.size() / 2.0, galley, ACCENT);
+                painter.galley(label.center() - galley.size() / 2.0, galley, theme.accent);
             }
         }
 
@@ -1578,18 +1329,26 @@ impl Grid {
         let mut delete_card = None;
         let mut outbound = None;
         let mut open = None;
-        let mut moved = false;
-        let visible: Vec<_> = active
-            .layout
-            .cards
-            .iter()
-            .enumerate()
-            .filter_map(|(i, card)| {
-                let boundary = Rect::from_min_size(screen(card.point), CARD_SIZE * zoom);
-                rect.intersects(boundary).then_some((i, boundary))
-            })
-            .collect();
+        let preview = self.wire_gesture.preview();
+        if let Some((from, target, cursor)) = preview {
+            if let Some(&index) = active.by_id.get(&from) {
+                let from = card_rect(&active.layout.cards[index]);
+                let end = target
+                    .and_then(|id| active.by_id.get(&id))
+                    .map(|&index| card_rect(&active.layout.cards[index]))
+                    .unwrap_or_else(|| Rect::from_center_size(cursor, Vec2::ZERO));
+                if from != end && !from.contains(end.center()) {
+                    painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                        connections::curve(from, end),
+                        false,
+                        Color32::TRANSPARENT,
+                        Stroke::new(2.0_f32, theme.accent),
+                    ));
+                }
+            }
+        }
         let mut image_requests = Vec::new();
+        let mut thumbnail_budget = THUMBNAIL_CACHE_SIZE / 2;
         for (i, card_rect) in visible {
             let card = &mut active.layout.cards[i];
             let mut card_painter = painter.clone();
@@ -1598,7 +1357,7 @@ impl Grid {
                 card_painter.multiply_opacity(1.0 - 0.64 * (1.0 - t).powi(3));
             }
             let painter = card_painter;
-            let selected = active.selected == Some(card.id);
+            let selected = active.all_selected || active.selected == Some(card.id);
             let can_draw_detail = zoom >= 0.46;
             let footer = Rect::from_min_max(
                 pos2(card_rect.left(), card_rect.bottom() - 35.0 * zoom),
@@ -1608,77 +1367,97 @@ impl Grid {
                 pos2(card_rect.right() - 35.0 * zoom, footer.top()),
                 footer.max,
             );
+            let grab_padding = (10.0 * zoom).clamp(2.0, 8.0);
+            let card_hit = card_rect.expand(grab_padding).intersect(rect);
+            let export_handle = Rect::from_min_max(
+                pos2(
+                    card_hit.left(),
+                    (footer.top() - 7.0 * zoom).max(card_hit.top()),
+                ),
+                card_hit.max,
+            );
             let response = ui
                 .interact(
-                    card_rect,
+                    card_hit,
                     ui.id().with(("card", card.id)),
                     Sense::click_and_drag(),
                 )
                 .on_hover_text_at_pointer(card.path.display().to_string());
-            if response.clicked() || response.drag_started() {
+            let path = active.project.root.join(&card.path);
+            let export =
+                (card.present && can_draw_detail && export_handle.is_positive()).then(|| {
+                    ui.interact(
+                        export_handle,
+                        ui.id().with(("file", card.id)),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::Grab)
+                    .on_hover_text_at_pointer("Drag this footer into another app")
+                });
+            let handle_hovered = export.as_ref().is_some_and(egui::Response::hovered);
+            let interaction = if let Some(export) = export {
+                if export.drag_started_by(egui::PointerButton::Primary) {
+                    outbound = Some(path.clone());
+                }
+                response.union(export)
+            } else {
+                response.clone()
+            };
+            if interaction.clicked() || response.drag_started_by(egui::PointerButton::Primary) {
                 click = Some(card.id);
             }
-            let path = active.project.root.join(&card.path);
-            if card.present {
-                response.context_menu(|ui| {
-                    if ui.button("Open").clicked() {
+            if !gesture_active && !shift {
+                design::context_menu(&interaction, |ui| {
+                    if card.present
+                        && design::menu_action(ui, theme, design::Icon::Open, "Open file")
+                    {
                         open = Some(path.clone());
-                        ui.close();
                     }
-                    if ui.add(design::danger("Delete file…")).clicked() {
-                        delete_card = Some(DeleteTarget::Item {
+                    if card.present {
+                        ui.separator();
+                    }
+                    if let Some(action) =
+                        Deletion::menu(ui, theme, "file", card.present, || DeleteTarget::Item {
                             project: active.project.clone(),
                             path: card.path.clone(),
                             folder: false,
-                        });
-                        ui.close();
+                        })
+                    {
+                        delete_card = Some(action);
                     }
                 });
             }
-            if response.double_clicked() && card.present {
+            if interaction.double_clicked() && card.present {
                 open = Some(path.clone());
             }
-            if response.dragged() {
-                active.camera = None;
-                card.point[0] += response.drag_delta().x / zoom;
-                card.point[1] += response.drag_delta().y / zoom;
-                moved = true;
-            }
-            let handle_hovered = if card.present && can_draw_detail {
-                let out = ui
-                    .interact(handle, ui.id().with(("file", card.id)), Sense::drag())
-                    .on_hover_cursor(egui::CursorIcon::Grab)
-                    .on_hover_text_at_pointer("Drag into another app");
-                if out.drag_started() {
-                    outbound = Some(path.clone());
-                }
-                out.hovered()
-            } else {
-                false
-            };
-
+            let moving_card = response.dragged_by(egui::PointerButton::Primary);
             let ext = storage::extension(&card.path);
             let tint = if card.present {
                 design::asset_tint(&ext)
             } else {
-                MUTED
+                theme.muted
             };
             let hover = design::ease(
                 ctx,
                 response.id.with("hover"),
                 response.hovered() || handle_hovered,
             );
-            let selection = design::ease(ctx, response.id.with("selection"), selected);
-            let border = BORDER
-                .lerp_to_gamma(MUTED.gamma_multiply(0.55), hover)
-                .lerp_to_gamma(ACCENT, selection);
-            let lift = hover * 1.5;
+            let connecting = preview
+                .is_some_and(|(source, target, _)| source == card.id || target == Some(card.id));
+            let selection =
+                design::ease(ctx, response.id.with("selection"), selected || connecting);
+            let dragging = design::ease(ctx, response.id.with("dragging"), moving_card);
+            let border = theme
+                .border
+                .lerp_to_gamma(theme.muted.gamma_multiply(0.55), hover)
+                .lerp_to_gamma(theme.accent, selection);
+            let lift = hover * 1.5 + dragging * 3.0;
             painter.rect_filled(
                 card_rect.translate(vec2(0.0, 3.0 + lift)),
                 10,
                 Color32::from_black_alpha(55),
             );
-            let highlight = CARD.lerp_to_gamma(Color32::from_rgb(44, 46, 53), hover);
+            let highlight = theme.card.lerp_to_gamma(theme.card_hover, hover);
             painter.rect_filled(card_rect, 10, highlight);
             if !can_draw_detail {
                 painter.rect_stroke(
@@ -1694,6 +1473,10 @@ impl Grid {
                 pos2(card_rect.right() - 5.0 * zoom, footer.top()),
             );
             painter.rect_filled(preview, 6, tint.gamma_multiply(0.14));
+            let thumbnail_candidate = card.present && is_thumbnail(&path) && thumbnail_budget > 0;
+            if thumbnail_candidate {
+                thumbnail_budget -= 1;
+            }
             if let Some(Some(texture)) = self.thumbs.get(&path).filter(|_| card.present) {
                 let size = texture.size_vec2();
                 let frame = painter.with_clip_rect(rect.intersect(preview.shrink(2.0 * zoom)));
@@ -1715,8 +1498,7 @@ impl Grid {
                 }
             } else {
                 design::file_symbol(&painter, preview.center(), 29.0 * zoom, tint);
-                if card.present
-                    && is_thumbnail(&path)
+                if thumbnail_candidate
                     && !self.thumbs.contains_key(&path)
                     && image_requests.len() < 6
                 {
@@ -1742,21 +1524,17 @@ impl Grid {
                 preview.min + vec2(5.0, 5.0) * zoom,
                 chip.size() + vec2(12.0, 5.0) * zoom,
             );
-            painter.rect_filled(
-                chip_rect,
-                4,
-                Color32::from_rgba_unmultiplied(18, 19, 23, 238),
-            );
+            painter.rect_filled(chip_rect, 4, theme.card_label);
             painter.galley(chip_rect.center() - chip.size() / 2.0, chip, tint);
             painter.line_segment(
                 [footer.left_top(), footer.right_top()],
-                Stroke::new(1.0_f32, BORDER),
+                Stroke::new(1.0_f32, theme.border),
             );
             let title = design::fit_line(
                 &painter,
                 &card.name(),
                 design::display_font((13.5 * zoom).max(8.0)),
-                TEXT,
+                theme.text,
                 footer.width() - 20.0 * zoom - if card.present { handle.width() } else { 0.0 },
             );
             painter.galley(
@@ -1765,17 +1543,21 @@ impl Grid {
                     footer.center().y - title.size().y / 2.0,
                 ),
                 title,
-                TEXT,
+                theme.text,
             );
             if card.present {
                 if handle_hovered {
-                    painter.rect_filled(handle.shrink(4.0 * zoom), 5, BORDER);
+                    painter.rect_filled(handle.shrink(4.0 * zoom), 5, theme.border);
                 }
                 design::external_arrow(
                     &painter,
                     handle.center(),
                     14.0 * zoom,
-                    if handle_hovered { ACCENT } else { MUTED },
+                    if handle_hovered {
+                        theme.accent
+                    } else {
+                        theme.muted
+                    },
                 );
             }
             painter.rect_stroke(
@@ -1785,8 +1567,8 @@ impl Grid {
                 egui::StrokeKind::Inside,
             );
         }
-        if moved {
-            active.mark_dirty(ctx)
+        if (gesture_active || shift) && ctx.pointer_hover_pos().is_some_and(unobstructed) {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         if active.layout.cards.is_empty() {
             let (title, detail) = if active.pending_scan.is_some() {
@@ -1800,7 +1582,7 @@ impl Grid {
                     "Drop files here or use Import to copy and sort them.",
                 )
             };
-            design::center_message(&painter, rect, title, detail);
+            design::center_message(theme, &painter, rect, title, detail);
         }
         if !self.picker_import.is_empty() {
             let position = if active.layout.cards.is_empty() {
@@ -1809,7 +1591,8 @@ impl Grid {
                 (rect.center() - origin) / zoom - CARD_SIZE / 2.0
             };
             let paths = std::mem::take(&mut self.picker_import);
-            self.import_drop(paths, [position.x, position.y], ctx);
+            let copy = std::mem::take(&mut self.paste_import);
+            self.import_drop(paths, [position.x, position.y], copy, ctx);
         }
         let dropped: Vec<_> = ctx.input(|i| {
             i.raw
@@ -1823,11 +1606,11 @@ impl Grid {
             painter.rect_stroke(
                 rect.shrink(5.0),
                 10,
-                Stroke::new(2.0_f32, ACCENT),
+                Stroke::new(2.0_f32, theme.accent),
                 egui::StrokeKind::Inside,
             );
         }
-        if self.deletion.is_none() && !dropped.is_empty() {
+        if self.deletion.is_none() && self.new_project.is_none() && !dropped.is_empty() {
             let pointer =
                 native_cursor(frame, ctx.pixels_per_point()).or_else(|| ctx.pointer_hover_pos());
             match pointer {
@@ -1836,7 +1619,7 @@ impl Grid {
                 }
                 _ => {
                     let point = (pointer.unwrap_or(rect.center()) - origin) / zoom;
-                    self.import_drop(dropped, [point.x, point.y], ctx);
+                    self.import_drop(dropped, [point.x, point.y], false, ctx);
                 }
             }
         }
@@ -1848,8 +1631,8 @@ impl Grid {
                 self.status = error
             }
         }
-        if let Some(target) = delete_card {
-            self.deletion = Some(Deletion::new(target));
+        if delete_card.is_some() {
+            self.deletion = delete_card;
         }
         if let Some(path) = outbound {
             if let Err(error) = file_drag(frame, path) {
@@ -1867,18 +1650,21 @@ impl Grid {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        let theme = self.theme;
         if self.search {
             let mut open = true;
             egui::Window::new("Find a file")
                 .open(&mut open)
                 .collapsible(false)
+                .resizable(false)
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 70.0])
                 .default_width(470.0)
                 .show(ctx, |ui| {
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut self.file_query)
-                            .hint_text("Filename, extension, or path")
-                            .desired_width(f32::INFINITY),
+                    let field = design::text_field(
+                        ui,
+                        theme,
+                        &mut self.file_query,
+                        "Filename, extension, or path",
                     );
                     if std::mem::take(&mut self.focus_search) {
                         field.request_focus()
@@ -1908,71 +1694,70 @@ impl Grid {
             }
             self.search = open;
         }
-        if let Some(name) = &mut self.new_name {
-            let mut open = true;
-            let mut create = false;
-            egui::Window::new("New project")
-                .open(&mut open)
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        if let Some(mut project) = self.new_project.take() {
+            let modal = egui::Modal::new(egui::Id::new("new-project"))
+                .frame(design::dialog_frame(theme))
                 .show(ctx, |ui| {
-                    let input = ui.text_edit_singleline(name);
-                    create = ui.add(design::primary("Create project")).clicked()
-                        || input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                });
-            if create {
-                let name = name.clone();
-                if let Some(root) = self.workspace().map(|ws| ws.root.clone()) {
-                    match storage::new_project(&root, &name) {
-                        Ok(root) => {
-                            self.add_project(root, true, ctx);
-                            open = false;
-                        }
-                        Err(error) => self.status = format!("Could not create project: {error}"),
+                    ui.set_width(390.0);
+                    design::dialog_heading(ui, theme, "New project", design::Icon::NewFolder);
+                    ui.label("Project name");
+                    let field =
+                        design::text_field(ui, theme, &mut project.name, "Name your project");
+                    if std::mem::take(&mut self.focus_new_project) {
+                        field.request_focus();
                     }
-                }
-            }
-            if !open {
-                self.new_name = None
-            }
-        }
-        if let Some((from, to, label)) = &mut self.edit_wire {
-            let mut open = true;
-            let mut save = false;
-            let mut remove = false;
-            egui::Window::new("File connection")
-                .open(&mut open)
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label("Relationship");
-                    ui.text_edit_singleline(label);
+                    ui.add_space(4.0);
+                    ui.label("Location (required)");
                     ui.horizontal(|ui| {
-                        save = ui
-                            .add_enabled(
-                                !label.trim().is_empty(),
-                                design::primary("Save connection"),
-                            )
-                            .clicked();
-                        remove = ui.button("Remove").clicked();
+                        if ui.button("Choose folder…").clicked() {
+                            let mut picker = rfd::FileDialog::new()
+                                .set_title("Choose where to create the project");
+                            if let Some(location) = &project.location {
+                                picker = picker.set_directory(location);
+                            }
+                            if let Some(location) = picker.pick_folder() {
+                                project.location = Some(location);
+                                project.error = None;
+                            }
+                        }
+                        let location = project
+                            .location
+                            .as_deref()
+                            .map(|path| path.display().to_string());
+                        let caption = location.as_deref().unwrap_or("No folder selected");
+                        ui.add(
+                            egui::Label::new(RichText::new(caption).color(theme.muted)).truncate(),
+                        )
+                        .on_hover_text(caption);
                     });
+                    if let Some(error) = &project.error {
+                        ui.colored_label(theme.danger, error);
+                    }
+                    ui.add_space(6.0);
+                    let valid = project.location.is_some() && !project.name.trim().is_empty();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let create = ui
+                            .add_enabled(valid, design::primary(theme, "Create project"))
+                            .clicked()
+                            || valid
+                                && field.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        (create, ui.button("Cancel").clicked())
+                    })
+                    .inner
                 });
-            if let Some(active) = &mut self.active {
-                if save {
-                    active.wire(*from, *to, label.trim().to_owned(), ctx);
-                    open = false;
+            if !modal.inner.1 && !modal.should_close() {
+                if let Some(location) = project.location.as_ref().filter(|_| modal.inner.0) {
+                    match storage::new_project(location, &project.name) {
+                        Ok(root) => self.add_project(root, true, ctx),
+                        Err(error) => {
+                            project.error = Some(format!("Could not create project: {error}"));
+                            self.new_project = Some(project);
+                        }
+                    }
+                } else {
+                    self.new_project = Some(project);
                 }
-                if remove {
-                    active
-                        .layout
-                        .wires
-                        .retain(|wire| !(wire.from == *from && wire.to == *to));
-                    active.mark_dirty(ctx);
-                    open = false;
-                }
-            }
-            if !open {
-                self.edit_wire = None
             }
         }
     }
@@ -1980,6 +1765,7 @@ impl Grid {
 
 impl eframe::App for Grid {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let theme = self.theme;
         if let Some(message) = self
             .active
             .as_mut()
@@ -1989,6 +1775,7 @@ impl eframe::App for Grid {
         }
         self.finish_imports(ctx);
         self.finish_thumbnail(ctx);
+        self.canvas_edit_shortcuts(ctx);
         if self
             .active
             .as_ref()
@@ -1998,67 +1785,56 @@ impl eframe::App for Grid {
             self.flush();
         }
         if self.deletion.is_none()
+            && self.new_project.is_none()
+            && self.option_search.is_none()
             && self.active.is_some()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::K))
         {
             self.search = true;
             self.focus_search = true;
         }
-        self.sidebar(ctx);
         self.toolbar(ctx);
-        self.details(ctx);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG))
+        self.sidebar(ctx);
+        if self.list {
+            self.wire_gesture.cancel();
+        }
+        let file_transition = design::ease(ctx, egui::Id::new("files-view-transition"), self.list);
+        let view_opacity = if self.list {
+            file_transition
+        } else {
+            1.0 - file_transition
+        };
+        let content = egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(if self.list {
+                theme.background
+            } else {
+                theme.panel
+            }))
             .show(ctx, |ui| {
+                let content = ui.max_rect();
+                ui.multiply_opacity(0.8 + 0.2 * view_opacity);
                 if self.active.is_none() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((ui.available_height() / 2.0 - 119.0).max(20.0));
-                        let (mark, _) = ui.allocate_exact_size(vec2(54.0, 54.0), Sense::hover());
-                        design::logo(ui.painter(), mark, ACCENT);
-                        ui.add_space(14.0);
-                        let workspace_chosen = self.workspace().is_some();
-                        ui.label(design::heading(
-                            if workspace_chosen {
-                                "Open a project"
-                            } else {
-                                "Choose your workspace"
-                            },
-                            29.0,
-                        ));
-                        ui.label(
-                            egui::RichText::new(if workspace_chosen {
-                                "Create a new project or open a folder already on your PC."
-                            } else {
-                                "Choose the folder where Grid. will create your projects."
-                            })
-                            .color(MUTED),
-                        );
-                        ui.add_space(14.0);
-                        if workspace_chosen {
-                            if ui.add(design::primary("+  New project")).clicked() {
-                                self.new_name = Some(String::new());
-                            }
-                            if ui.button("Open existing folder…").clicked() {
-                                self.open_project_folder(ctx);
-                            }
-                        } else if ui.add(design::primary("Choose folder…")).clicked() {
-                            self.pick_workspace(ctx);
-                        }
-                    });
+                    design::canvas_background(
+                        theme,
+                        &ui.painter_at(ui.max_rect()),
+                        ui.max_rect(),
+                        Vec2::ZERO,
+                        1.0,
+                    );
                 } else if self.list {
                     egui::Frame::new()
                         .inner_margin(egui::Margin::symmetric(20, 15))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(design::heading("Project files", 24.0));
+                                ui.label(design::heading(theme, "Project files", 24.0));
                                 ui.selectable_value(&mut self.folder_view, false, "All files");
                                 ui.selectable_value(&mut self.folder_view, true, "Folders");
                             });
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.file_query)
-                                    .hint_text("Find files by name, type, or path…")
-                                    .margin(vec2(10.0, 8.0))
-                                    .desired_width(f32::INFINITY),
+                            design::text_field(
+                                ui,
+                                theme,
+                                &mut self.file_query,
+                                "Find files by name, type, or path…",
                             );
                             if self.folder_view {
                                 self.folder_rows(ui);
@@ -2069,8 +1845,12 @@ impl eframe::App for Grid {
                 } else {
                     self.canvas(ui, ctx, frame);
                 }
-            });
+                content
+            })
+            .inner;
+        self.details(ctx, content);
         self.dialogs(ctx);
+        self.option_search_dialog(ctx);
         self.delete_dialog(ctx, frame);
         if let Some(start) = self.startup.take() {
             if let Some(report) = std::env::var_os("GRID_STARTUP_REPORT") {
@@ -2160,6 +1940,35 @@ fn file_drag(frame: &eframe::Frame, path: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connecting_twice_keeps_one_link_and_preserves_its_name() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let project = Project {
+            id: "links".into(),
+            root: directory.path().to_owned(),
+            managed: false,
+        };
+        let mut active = Active::new(project, Layout::default(), &ctx);
+        active.add_file("first.txt".into(), None);
+        active.add_file("second.txt".into(), None);
+        let from = active.layout.cards[0].id;
+        let to = active.layout.cards[1].id;
+        active.connect(from, to, &ctx);
+        assert_eq!(active.layout.wires.len(), 1);
+        assert!(active.layout.wires[0].label.is_empty());
+        active.layout.wires[0].label = "Reference".into();
+        active.connect(to, from, &ctx);
+        active.connect(from, from, &ctx);
+        assert_eq!(active.layout.wires.len(), 1);
+        let file = directory.path().join("layout.json");
+        storage::save(&file, &active.layout)?;
+        let restored: Layout = storage::load(&file)?;
+        assert_eq!(restored.wires[0].label, "Reference");
+        assert_eq!(restored.wires[0].other(from), Some(to));
+        Ok(())
+    }
 
     #[test]
     fn watches_external_changes_and_preserves_card_id_on_rename() -> std::io::Result<()> {

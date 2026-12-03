@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+arboard = { version = "3.7", default-features = false }
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow"] }
 drag = "2.1.1"
 raw-window-handle = "0.6"

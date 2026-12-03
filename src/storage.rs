@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     io::{self, ErrorKind},
     path::{Component, Path, PathBuf},
@@ -8,19 +9,47 @@ use walkdir::WalkDir;
 
 pub const FOLDERS: [&str; 5] = ["Images", "3D", "Design", "Archives", "Unsorted"];
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub version: u32,
-    pub workspaces: Vec<Workspace>,
-    pub active_workspace: usize,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-pub struct Workspace {
-    pub root: PathBuf,
     pub projects: Vec<Project>,
     pub active_project: Option<String>,
+    pub detached_projects: Vec<Project>,
+    #[serde(skip_serializing, rename = "workspaces")]
+    legacy_workspaces: Vec<LegacyWorkspace>,
+    #[serde(skip_serializing, rename = "active_workspace")]
+    legacy_active_workspace: usize,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct LegacyWorkspace {
+    projects: Vec<Project>,
+    active_project: Option<String>,
+}
+
+impl Settings {
+    pub fn migrate_projects(&mut self) {
+        let mut workspaces = std::mem::take(&mut self.legacy_workspaces);
+        if let Some(workspace) = workspaces.get(self.legacy_active_workspace) {
+            self.active_project = workspace.active_project.clone();
+            workspaces[..=self.legacy_active_workspace].rotate_right(1);
+        }
+        let mut roots: HashSet<_> = self
+            .projects
+            .iter()
+            .map(|project| project.root.clone())
+            .collect();
+        for project in workspaces
+            .into_iter()
+            .flat_map(|workspace| workspace.projects)
+        {
+            if roots.insert(project.root.clone()) {
+                self.projects.push(project);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -40,7 +69,7 @@ impl Project {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
     pub cards: Vec<Card>,
@@ -48,9 +77,31 @@ pub struct Layout {
     pub next_id: u64,
     pub pan: [f32; 2],
     pub zoom: Option<f32>,
+    pub hidden_paths: HashSet<PathBuf>,
 }
 
-#[derive(Serialize, Deserialize)]
+impl Layout {
+    pub fn is_hidden(&self, path: &Path) -> bool {
+        path.ancestors()
+            .any(|path| self.hidden_paths.contains(path))
+    }
+
+    pub fn remove_items(&mut self, path: &Path) {
+        let mut removed = HashSet::new();
+        self.cards.retain(|card| {
+            if card.path.starts_with(path) {
+                removed.insert(card.id);
+                false
+            } else {
+                true
+            }
+        });
+        self.wires
+            .retain(|wire| !removed.contains(&wire.from) && !removed.contains(&wire.to));
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Card {
     pub id: u64,
     pub path: PathBuf,
@@ -75,11 +126,24 @@ impl Card {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Wire {
     pub from: u64,
     pub to: u64,
+    #[serde(default)]
     pub label: String,
+}
+
+impl Wire {
+    pub fn other(&self, card: u64) -> Option<u64> {
+        if self.from == card {
+            Some(self.to)
+        } else if self.to == card {
+            Some(self.from)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn matches_search(key: &str, query: &str) -> bool {
@@ -202,6 +266,14 @@ pub fn scan(root: &Path) -> Scan {
 }
 
 pub fn import(project: &Project, source: &Path) -> io::Result<PathBuf> {
+    import_file(project, source, false)
+}
+
+pub fn copy_into_project(project: &Project, source: &Path) -> io::Result<PathBuf> {
+    import_file(project, source, true)
+}
+
+fn import_file(project: &Project, source: &Path, copy: bool) -> io::Result<PathBuf> {
     if !source.is_file() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -210,15 +282,15 @@ pub fn import(project: &Project, source: &Path) -> io::Result<PathBuf> {
     }
     let source = source.canonicalize()?;
     let root = project.root.canonicalize()?;
-    if let Ok(existing) = source.strip_prefix(&root) {
-        return Ok(existing.to_owned());
-    }
-    let folder = if project.managed {
-        root.clone()
-    } else {
-        root.join("Imports")
+    let folder = match source.strip_prefix(&root) {
+        Ok(existing) if !copy => return Ok(existing.to_owned()),
+        Ok(_) => source
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing file directory"))?
+            .to_owned(),
+        Err(_) if project.managed => root.join(category(&source)),
+        Err(_) => root.join("Imports").join(category(&source)),
     };
-    let folder = folder.join(category(&source));
     // Check every destination component before creating it. An existing link must
     // not redirect an import beyond the project folder.
     let relative_folder = folder.strip_prefix(&root).map_err(io::Error::other)?;
@@ -289,6 +361,56 @@ pub fn import(project: &Project, source: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasting_into_the_same_project_copies_instead_of_repositioning() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let project = Project {
+            id: "copy".into(),
+            root: directory.path().to_owned(),
+            managed: false,
+        };
+        let source = project.root.join("note.txt");
+        fs::write(&source, b"original")?;
+        assert_eq!(import(&project, &source)?, Path::new("note.txt"));
+        let copy = copy_into_project(&project, &source)?;
+        assert_eq!(copy, Path::new("note (2).txt"));
+        assert_eq!(fs::read(source)?, fs::read(project.root.join(copy))?);
+        Ok(())
+    }
+
+    #[test]
+    fn merges_legacy_workspaces_and_preserves_the_active_project_id() {
+        let project =
+            |id: &str, root: &str| serde_json::json!({"id": id, "root": root, "managed": false});
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "active_workspace": 1,
+            "workspaces": [
+                {"projects": [project("earlier", "Shared"), project("extra", "Extra")]},
+                {"projects": [project("selected", "Shared")], "active_project": "selected"}
+            ],
+            "detached_projects": [project("detached", "Detached")]
+        }))
+        .unwrap();
+        settings.migrate_projects();
+        assert_eq!(settings.active_project.as_deref(), Some("selected"));
+        assert_eq!(
+            settings
+                .projects
+                .iter()
+                .map(|project| project.id.as_str())
+                .collect::<Vec<_>>(),
+            ["selected", "extra"]
+        );
+        assert_eq!(settings.detached_projects[0].id, "detached");
+        assert!(
+            serde_json::to_value(&settings)
+                .unwrap()
+                .get("workspaces")
+                .is_none()
+        );
+    }
 
     #[test]
     fn routes_imports_and_keeps_duplicate_names_without_moving_sources() -> io::Result<()> {

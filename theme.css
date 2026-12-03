@@ -1,0 +1,33 @@
+/* Edit these values, then choose View → Theme → Reload theme in GRID. */
+/* GRID reads the custom properties in this :root block. */
+/* Use hex colors (#rgb, #rrggbb, or #rrggbbaa) and px for sizes. */
+:root {
+  --background: #101011;
+  --panel: #181819;
+  --card: #242426;
+  --border: #333335;
+  --text: #d5d4d6;
+  --muted: #a09fa3;
+  --accent: #d3cfd8;
+  --accent-text: #151516;
+  --danger: #ffafa9;
+  --input: #151516;
+  --hover: #28282b;
+  --pressed: #39383c;
+  --selection: #39373e;
+  --project-selection: #2c2b2e;
+  --grid-dot: #2d2d30;
+  --wire: #777481;
+  --card-hover: #2e2d32;
+  --card-label: #161618ee;
+  --body-size: 14px;
+  --button-size: 13.5px;
+  --heading-size: 21px;
+  --gap: 8px;
+  --button-radius: 7px;
+  --window-radius: 12px;
+  --rail-width: 48px;
+  --sidebar-width: 254px;
+  --canvas-radius: 16px;
+  --grid-spacing: 23px;
+}

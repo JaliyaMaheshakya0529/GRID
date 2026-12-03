@@ -1,17 +1,10 @@
+use crate::theme::Theme;
+use eframe::egui::emath::GuiRounding;
 use eframe::egui::{
     self, Align2, Color32, FontFamily, FontId, Rect, RichText, Stroke, TextStyle, Vec2, vec2,
 };
 
-pub const BG: Color32 = Color32::from_rgb(19, 20, 23);
-pub const PANEL: Color32 = Color32::from_rgb(26, 27, 31);
-pub const CARD: Color32 = Color32::from_rgb(34, 36, 41);
-pub const BORDER: Color32 = Color32::from_rgb(52, 54, 60);
-pub const TEXT: Color32 = Color32::from_rgb(242, 241, 236);
-pub const MUTED: Color32 = Color32::from_rgb(167, 169, 179);
-pub const DANGER: Color32 = Color32::from_rgb(255, 175, 169);
-pub const ACCENT: Color32 = Color32::from_rgb(232, 245, 163);
-
-pub fn apply(ctx: &egui::Context) {
+pub fn apply(theme: Theme, ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Some(windows) = std::env::var_os("WINDIR") {
         for (alias, name) in [
@@ -52,45 +45,38 @@ pub fn apply(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::proportional(14.0));
+        .insert(TextStyle::Body, FontId::proportional(theme.body_size));
     style
         .text_styles
-        .insert(TextStyle::Button, FontId::proportional(13.5));
+        .insert(TextStyle::Button, FontId::proportional(theme.button_size));
     style
         .text_styles
-        .insert(TextStyle::Heading, display_font(21.0));
-    style.spacing.item_spacing = vec2(8.0, 8.0);
+        .insert(TextStyle::Heading, display_font(theme.heading_size));
+    style.spacing.item_spacing = Vec2::splat(theme.gap);
     style.spacing.button_padding = vec2(11.0, 4.0);
     style.spacing.interact_size.y = 30.0;
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = PANEL;
-    visuals.extreme_bg_color = Color32::from_rgb(20, 21, 25);
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.window_corner_radius = 12.into();
-    visuals.selection.bg_fill = Color32::from_rgb(58, 66, 43);
-    visuals.selection.stroke.color = ACCENT;
+    visuals.panel_fill = theme.background;
+    visuals.window_fill = theme.panel;
+    visuals.extreme_bg_color = theme.input;
+    visuals.window_stroke = Stroke::new(1.0_f32, theme.border);
+    visuals.window_corner_radius = (theme.window_radius.round() as u8).into();
+    visuals.selection.bg_fill = theme.selection;
+    visuals.selection.stroke.color = theme.accent;
     visuals.override_text_color = None;
-    visuals.widgets.noninteractive.fg_stroke.color = TEXT;
+    visuals.widgets.noninteractive.fg_stroke.color = theme.text;
+    visuals.widgets.noninteractive.bg_stroke.color = theme.border;
     for (widget, fill, text) in [
-        (&mut visuals.widgets.inactive, CARD, TEXT),
-        (
-            &mut visuals.widgets.hovered,
-            Color32::from_rgb(46, 49, 55),
-            TEXT,
-        ),
-        (
-            &mut visuals.widgets.active,
-            Color32::from_rgb(56, 60, 65),
-            ACCENT,
-        ),
-        (&mut visuals.widgets.open, CARD, TEXT),
+        (&mut visuals.widgets.inactive, theme.card, theme.text),
+        (&mut visuals.widgets.hovered, theme.hover, theme.text),
+        (&mut visuals.widgets.active, theme.pressed, theme.accent),
+        (&mut visuals.widgets.open, theme.card, theme.text),
     ] {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
         widget.fg_stroke.color = text;
-        widget.bg_stroke = Stroke::new(1.0_f32, BORDER);
-        widget.corner_radius = 7.into();
+        widget.bg_stroke = Stroke::new(1.0_f32, theme.border);
+        widget.corner_radius = (theme.button_radius.round() as u8).into();
         widget.expansion = 0.0;
     }
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -119,32 +105,391 @@ pub fn display_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("display".into()))
 }
 
-pub fn heading(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text).font(display_font(size)).color(TEXT)
+pub fn heading(theme: Theme, text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text)
+        .font(display_font(size * theme.heading_size / 21.0))
+        .color(theme.text)
 }
 
-pub fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).font(display_font(13.5)).color(BG))
-        .fill(ACCENT)
-        .stroke(Stroke::NONE)
-        .corner_radius(7)
-        .min_size(vec2(0.0, 34.0))
+pub fn primary(theme: Theme, text: &str) -> egui::Button<'_> {
+    egui::Button::new(
+        RichText::new(text)
+            .font(display_font(theme.button_size))
+            .color(theme.accent_text),
+    )
+    .fill(theme.accent)
+    .stroke(Stroke::NONE)
+    .corner_radius(theme.button_radius.round() as u8)
+    .min_size(vec2(0.0, 34.0))
 }
 
-pub fn label(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).font(display_font(11.0)).color(MUTED));
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Sidebar,
+    Back,
+    Forward,
+    Folder,
+    File,
+    NewFolder,
+    More,
+    Open,
+    Hide,
+    Trash,
+    Close,
 }
 
-pub fn logo(painter: &egui::Painter, rect: Rect, fill: Color32) {
-    painter.rect_filled(rect, 8, fill);
-    let size = rect.width() * 0.15;
-    for y in [-1.0, 1.0] {
-        for x in [-1.0, 1.0] {
-            let tile =
-                Rect::from_center_size(rect.center() + vec2(x, y) * size * 0.8, Vec2::splat(size));
-            painter.rect_filled(tile, 1, BG);
+pub fn chrome_button(
+    ui: &mut egui::Ui,
+    theme: Theme,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let (_, response) = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::click())
+        })
+        .inner;
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, label)
+    });
+    paint_chrome_button(ui, theme, icon, &response, selected, enabled);
+    response.on_hover_text(label)
+}
+
+pub fn paint_chrome_button(
+    ui: &egui::Ui,
+    theme: Theme,
+    icon: Icon,
+    response: &egui::Response,
+    selected: bool,
+    enabled: bool,
+) {
+    let rect = response.rect;
+    let active = ease(ui.ctx(), response.id.with("selected"), selected);
+    let hover = ease(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered() || response.has_focus(),
+    );
+    let fill = theme
+        .hover
+        .gamma_multiply(hover)
+        .lerp_to_gamma(theme.project_selection, active);
+    ui.painter()
+        .rect_filled(rect, theme.button_radius.round() as u8, fill);
+    let color = match (selected || response.hovered(), enabled) {
+        (_, false) => theme.muted.gamma_multiply(0.48),
+        (true, true) => theme.text,
+        (false, true) => theme.muted,
+    };
+    chrome_icon(ui.painter(), rect, icon, color);
+}
+
+pub fn chrome_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    let scale = (rect.width().min(rect.height()) / 22.0).clamp(0.8, 1.12);
+    let center = rect.center().round_to_pixels(painter.pixels_per_point());
+    let stroke = Stroke::new(1.55 * scale, color);
+    let point = |(x, y)| center + vec2(x, y) * scale;
+    let line = |points: &[(f32, f32)]| {
+        let points: Vec<_> = points.iter().copied().map(point).collect();
+        round_line(painter, &points, stroke);
+    };
+    match icon {
+        Icon::Sidebar => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(16.0, 16.0) * scale),
+                3,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            line(&[(-2.65, -7.0), (-2.65, 7.0)]);
+        }
+        Icon::Back => line(&[(2.5, -5.0), (-2.5, 0.0), (2.5, 5.0)]),
+        Icon::Forward => line(&[(-2.5, -5.0), (2.5, 0.0), (-2.5, 5.0)]),
+        Icon::Folder | Icon::NewFolder => {
+            line(&[
+                (-8.0, -5.8),
+                (-2.4, -5.8),
+                (0.0, -3.4),
+                (8.0, -3.4),
+                (8.0, 6.1),
+                (-8.0, 6.1),
+                (-8.0, -5.8),
+            ]);
+            if matches!(icon, Icon::NewFolder) {
+                line(&[(-2.0, 2.0), (3.0, 2.0)]);
+                line(&[(0.5, -0.5), (0.5, 4.5)]);
+            }
+        }
+        Icon::File => {
+            line(&[
+                (-6.6, -7.3),
+                (1.6, -7.3),
+                (6.6, -2.3),
+                (6.6, 7.3),
+                (-6.6, 7.3),
+                (-6.6, -7.3),
+            ]);
+            line(&[(1.6, -7.3), (1.6, -2.3), (6.6, -2.3)]);
+            line(&[(-3.0, 1.0), (2.5, 1.0)]);
+            line(&[(-3.0, 4.0), (1.0, 4.0)]);
+        }
+        Icon::More => {
+            for x in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(point((x, 0.0)), 1.25 * scale, color);
+            }
+        }
+        Icon::Open => {
+            line(&[(-6.0, -3.0), (-6.0, 6.0), (3.0, 6.0), (3.0, 2.5)]);
+            line(&[(-1.5, 1.5), (6.0, -6.0), (0.5, -6.0)]);
+            line(&[(6.0, -6.0), (6.0, -0.5)]);
+        }
+        Icon::Hide => {
+            painter.circle_stroke(center, 6.5 * scale, stroke);
+            line(&[(-2.5, 0.0), (2.5, 0.0)]);
+        }
+        Icon::Trash => {
+            line(&[(-7.0, -4.0), (7.0, -4.0)]);
+            line(&[(-2.5, -6.5), (2.5, -6.5)]);
+            line(&[
+                (-5.0, -3.0),
+                (-4.5, 5.0),
+                (-3.5, 6.0),
+                (3.5, 6.0),
+                (4.5, 5.0),
+                (5.0, -3.0),
+            ]);
+        }
+        Icon::Close => {
+            line(&[(-4.5, -4.5), (4.5, 4.5)]);
+            line(&[(4.5, -4.5), (-4.5, 4.5)]);
         }
     }
+}
+
+fn round_line(painter: &egui::Painter, points: &[egui::Pos2], stroke: Stroke) {
+    let closed = points.len() > 3 && points.first() == points.last();
+    let count = points.len() - usize::from(closed);
+    let mut path = Vec::with_capacity(count * 4 + 1);
+    for (index, &vertex) in points[..count].iter().enumerate() {
+        if !closed && (index == 0 || index + 1 == count) {
+            path.push(vertex);
+            continue;
+        }
+        let previous = points[(index + count - 1) % count];
+        let next = points[(index + 1) % count];
+        let trim = |neighbor| {
+            let length = vertex.distance(neighbor);
+            vertex.lerp(neighbor, (2.1 / length).min(0.44))
+        };
+        let start = trim(previous);
+        let end = trim(next);
+        for step in 0..=3 {
+            let t = step as f32 / 3.0;
+            path.push(start.lerp(vertex, t).lerp(vertex.lerp(end, t), t));
+        }
+    }
+    if closed {
+        path.push(path[0]);
+    } else {
+        painter.circle_filled(points[0], stroke.width / 2.0, stroke.color);
+        painter.circle_filled(points[count - 1], stroke.width / 2.0, stroke.color);
+    }
+    painter.add(egui::Shape::line(path, stroke));
+}
+
+pub fn floating_frame(theme: Theme) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme.panel)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(theme.window_radius.round() as u8)
+        .inner_margin(egui::Margin::same(12))
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_black_alpha(115),
+        })
+}
+
+pub fn dialog_frame(theme: Theme) -> egui::Frame {
+    floating_frame(theme).inner_margin(egui::Margin::same(18))
+}
+
+pub fn dialog_heading(ui: &mut egui::Ui, theme: Theme, title: &str, icon: Icon) {
+    ui.horizontal(|ui| {
+        let (badge, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+        let color = if matches!(icon, Icon::Trash) {
+            theme.danger
+        } else {
+            theme.accent
+        };
+        ui.painter()
+            .rect_filled(badge, 9, theme.card.lerp_to_gamma(color, 0.14));
+        chrome_icon(ui.painter(), badge, icon, color);
+        ui.label(heading(theme, title, 22.0));
+    });
+    ui.add_space(5.0);
+}
+
+pub fn menu_style(style: &mut egui::Style) {
+    egui::containers::menu::menu_style(style);
+    style.spacing.item_spacing = vec2(4.0, 2.0);
+    style.spacing.button_padding = vec2(9.0, 3.0);
+    style.spacing.interact_size.y = 29.0;
+    style.spacing.menu_margin = egui::Margin::same(6);
+}
+
+pub fn text_field(
+    ui: &mut egui::Ui,
+    theme: Theme,
+    value: &mut String,
+    hint: &str,
+) -> egui::Response {
+    let id = crate::edit::prepare_field(ui, value.chars().count());
+    let response = ui.add(
+        egui::TextEdit::singleline(value)
+            .id(id)
+            .desired_width(f32::INFINITY)
+            .min_size(vec2(0.0, 32.0))
+            .margin(egui::Margin::symmetric(10, 6))
+            .background_color(theme.input)
+            .text_color(theme.text)
+            .hint_text(RichText::new(hint).color(theme.muted)),
+    );
+    crate::edit::remember_field(&response);
+    response
+}
+
+pub fn context_menu<T>(response: &egui::Response, contents: impl FnOnce(&mut egui::Ui) -> T) {
+    action_popup(egui::Popup::context_menu(response), contents);
+}
+
+pub fn button_menu<T>(response: &egui::Response, contents: impl FnOnce(&mut egui::Ui) -> T) {
+    action_popup(
+        egui::Popup::menu(response)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(3.0),
+        contents,
+    );
+}
+
+fn action_popup<T>(popup: egui::Popup<'_>, contents: impl FnOnce(&mut egui::Ui) -> T) {
+    popup.width(196.0).style(menu_style).show(|ui| {
+        ui.set_width(196.0);
+        contents(ui)
+    });
+}
+
+pub fn menu_action(ui: &mut egui::Ui, theme: Theme, icon: Icon, label: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width().clamp(178.0, 196.0), 30.0),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let active = ease(
+        ui.ctx(),
+        response.id,
+        response.hovered() || response.has_focus(),
+    );
+    let danger = matches!(icon, Icon::Trash);
+    let color = if danger { theme.danger } else { theme.text };
+    let icon_color = if danger { theme.danger } else { theme.muted };
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        theme.button_radius.round() as u8,
+        theme.hover.gamma_multiply(active),
+    );
+    chrome_icon(
+        painter,
+        Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), Vec2::splat(20.0)),
+        icon,
+        icon_color,
+    );
+    let galley = fit_line(
+        painter,
+        label,
+        FontId::proportional(theme.button_size),
+        color,
+        rect.width() - 43.0,
+    );
+    painter.galley(
+        rect.left_center() + vec2(35.0, -galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    if response.clicked() {
+        ui.close();
+    }
+    response.clicked()
+}
+
+pub fn canvas_background(theme: Theme, painter: &egui::Painter, rect: Rect, pan: Vec2, zoom: f32) {
+    let radius = theme
+        .canvas_radius
+        .min(rect.width().min(rect.height()) / 2.0)
+        .max(0.0);
+    painter.rect_filled(rect, radius, theme.background);
+    if rect.is_negative() || rect.area() == 0.0 {
+        return;
+    }
+    let step = theme.grid_spacing * zoom.clamp(0.72, 1.8);
+    let ctx = painter.ctx();
+    let id = egui::Id::new("canvas-dot-texture");
+    let texture = ctx
+        .data(|data| data.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let pixels = (0..32 * 32)
+                .map(|index| {
+                    let point = vec2((index % 32) as f32, (index / 32) as f32) - Vec2::splat(15.5);
+                    let alpha = ((2.05 - point.length()) / 1.1).clamp(0.0, 1.0);
+                    Color32::from_white_alpha((alpha * 255.0).round() as u8)
+                })
+                .collect();
+            let texture = ctx.load_texture(
+                "Canvas dot",
+                egui::ColorImage::new([32, 32], pixels),
+                egui::TextureOptions::LINEAR_REPEAT,
+            );
+            ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+            texture
+        });
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    let phase = vec2(
+        (pan.x + 1.0).rem_euclid(step),
+        (pan.y + 1.0).rem_euclid(step),
+    );
+    let vertex = |pos| egui::epaint::Vertex {
+        pos,
+        uv: ((pos - rect.min - phase) / step + Vec2::splat(0.5)).to_pos2(),
+        color: theme.grid_dot,
+    };
+    mesh.vertices.push(vertex(rect.center()));
+    let inner = rect.shrink(radius);
+    for (corner, first_angle) in [
+        (inner.right_top(), -std::f32::consts::FRAC_PI_2),
+        (inner.right_bottom(), 0.0),
+        (inner.left_bottom(), std::f32::consts::FRAC_PI_2),
+        (inner.left_top(), std::f32::consts::PI),
+    ] {
+        for segment in 0..=4 {
+            let angle = first_angle + std::f32::consts::FRAC_PI_2 * (segment as f32 / 4.0);
+            mesh.vertices
+                .push(vertex(corner + Vec2::angled(angle) * radius));
+        }
+    }
+    for index in 1..mesh.vertices.len() as u32 {
+        let next = if index + 1 == mesh.vertices.len() as u32 {
+            1
+        } else {
+            index + 1
+        };
+        mesh.add_triangle(0, index, next);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 pub fn fit_line(
@@ -175,9 +520,12 @@ pub fn asset_tint(ext: &str) -> Color32 {
 pub fn external_arrow(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
     let p = |x, y| center + vec2(x, y) * size;
     let stroke = Stroke::new(1.4_f32, color);
-    painter.line_segment([p(-0.33, 0.33), p(0.33, -0.33)], stroke);
-    painter.line_segment([p(-0.12, -0.33), p(0.33, -0.33)], stroke);
-    painter.line_segment([p(0.33, -0.33), p(0.33, 0.12)], stroke);
+    round_line(painter, &[p(-0.33, 0.33), p(0.33, -0.33)], stroke);
+    round_line(
+        painter,
+        &[p(-0.12, -0.33), p(0.33, -0.33), p(0.33, 0.12)],
+        stroke,
+    );
 }
 
 pub fn file_symbol(painter: &egui::Painter, center: egui::Pos2, size: f32, color: Color32) {
@@ -202,28 +550,31 @@ pub fn file_symbol(painter: &egui::Painter, center: egui::Pos2, size: f32, color
     painter.line_segment([p(-0.16, 0.18), p(0.08, 0.18)], stroke);
 }
 
-pub fn center_message(painter: &egui::Painter, rect: Rect, title: &str, detail: &str) {
+pub fn center_message(
+    theme: Theme,
+    painter: &egui::Painter,
+    rect: Rect,
+    title: &str,
+    detail: &str,
+) {
     let at = rect.center();
-    let icon = Rect::from_center_size(at - vec2(0.0, 51.0), vec2(52.0, 52.0));
-    painter.rect(
-        icon,
-        12,
-        CARD,
-        Stroke::new(1.0_f32, BORDER),
-        egui::StrokeKind::Inside,
-    );
-    file_symbol(painter, icon.center(), 23.0, ACCENT);
-    painter.text(at, Align2::CENTER_CENTER, title, display_font(23.0), TEXT);
     painter.text(
-        at + vec2(0.0, 30.0),
+        at,
+        Align2::CENTER_CENTER,
+        title,
+        display_font(17.0),
+        theme.muted,
+    );
+    painter.text(
+        at + vec2(0.0, 24.0),
         Align2::CENTER_CENTER,
         detail,
-        FontId::proportional(14.0),
-        MUTED,
+        FontId::proportional(theme.body_size - 1.0),
+        theme.muted,
     );
 }
 
-pub fn app_icon() -> egui::IconData {
+pub fn app_icon(theme: Theme) -> egui::IconData {
     let mut rgba = Vec::with_capacity(32 * 32 * 4);
     for y in 0_i32..32 {
         for x in 0_i32..32 {
@@ -233,9 +584,14 @@ pub fn app_icon() -> egui::IconData {
             let pixel = if dx * dx + dy * dy > 49 {
                 [0, 0, 0, 0]
             } else if tile {
-                [BG.r(), BG.g(), BG.b(), 255]
+                [
+                    theme.background.r(),
+                    theme.background.g(),
+                    theme.background.b(),
+                    255,
+                ]
             } else {
-                [ACCENT.r(), ACCENT.g(), ACCENT.b(), 255]
+                [theme.accent.r(), theme.accent.g(), theme.accent.b(), 255]
             };
             rgba.extend(pixel);
         }
@@ -247,8 +603,12 @@ pub fn app_icon() -> egui::IconData {
     }
 }
 
-pub fn danger(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(DANGER))
+pub fn danger(theme: Theme, text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(theme.danger))
+        .fill(theme.card.lerp_to_gamma(theme.danger, 0.16))
+        .stroke(Stroke::NONE)
+        .corner_radius(theme.button_radius.round() as u8)
+        .min_size(vec2(0.0, 34.0))
 }
 
 pub fn ease(ctx: &egui::Context, id: egui::Id, active: bool) -> f32 {
