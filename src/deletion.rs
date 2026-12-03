@@ -8,8 +8,9 @@ use windows::{
             CoUninitialize, IBindCtx,
         },
         UI::Shell::{
-            FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FileOperation,
-            IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
+            FOF_NOERRORUI, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE,
+            FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink,
+            IShellItem, SHCreateItemFromParsingName,
         },
     },
     core::PCWSTR,
@@ -104,7 +105,7 @@ impl Grid {
         }
     }
 
-    pub fn delete_dialog(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+    pub fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut state) = self.deletion.take() else {
             return;
         };
@@ -231,21 +232,10 @@ impl Grid {
                 .map(|project| project.root.clone())
                 .chain([self.data.clone()])
                 .collect();
-            let hwnd = {
-                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                frame
-                    .window_handle()
-                    .ok()
-                    .and_then(|handle| match handle.as_raw() {
-                        RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
-                        _ => None,
-                    })
-                    .unwrap_or_default()
-            };
             let (sender, receiver) = mpsc::channel();
             let repaint = ctx.clone();
             std::thread::spawn(move || {
-                let result = recycle_targets(&targets, &protected, hwnd);
+                let result = recycle_targets(&targets, &protected);
                 let _ = sender.send(result);
                 repaint.request_repaint();
             });
@@ -285,7 +275,7 @@ impl Grid {
                         std::io::Error::other("Open the project before removing this item.")
                     })?;
                 let mut layout = active.layout.clone();
-                layout.hidden_paths.insert(path.clone());
+                layout.visibility.hide(path.clone());
                 layout.remove_items(path);
                 let layout_path = self
                     .data
@@ -359,11 +349,7 @@ impl Grid {
     }
 }
 
-fn recycle_targets(
-    targets: &[DeleteTarget],
-    protected: &[PathBuf],
-    hwnd: isize,
-) -> (usize, Option<String>) {
+fn recycle_targets(targets: &[DeleteTarget], protected: &[PathBuf]) -> (usize, Option<String>) {
     let paths = targets
         .iter()
         .map(|target| validate(target, protected))
@@ -373,11 +359,45 @@ fn recycle_targets(
         Err(error) => return (0, Some(error)),
     };
     for (index, path) in paths.iter().enumerate() {
-        if let Err(error) = recycle(path, hwnd) {
+        if let Err(error) = recycle_in_helper(path) {
             return (index, Some(format!("{} — {error}", path.display())));
         }
     }
     (paths.len(), None)
+}
+
+fn recycle_in_helper(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    let output =
+        std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
+            .arg("--grid-recycle-helper")
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|error| format!("Could not start Windows deletion: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let message = String::from_utf8_lossy(&output.stderr);
+    let message = message.trim();
+    if message.is_empty() {
+        Err(format!(
+            "Windows deletion stopped unexpectedly ({}).",
+            output.status
+        ))
+    } else {
+        Err(message.to_owned())
+    }
+}
+
+pub(super) fn recycle_helper(path: &Path) -> Result<(), String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("Cannot access this item: {error}"))?;
+    if !path.is_absolute() || path.parent().is_none() || metadata.file_attributes() & 0x400 != 0 {
+        return Err("Select an existing local file or an ordinary folder.".into());
+    }
+    recycle(path, 0)
 }
 
 fn validate(target: &DeleteTarget, protected: &[PathBuf]) -> Result<PathBuf, String> {
@@ -436,7 +456,11 @@ fn recycle(path: &Path, owner: isize) -> Result<(), String> {
                 CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
             operation.SetOwnerWindow(HWND(owner))?;
             operation.SetOperationFlags(
-                FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING,
+                FOFX_RECYCLEONDELETE
+                    | FOFX_ADDUNDORECORD
+                    | FOF_WANTNUKEWARNING
+                    | FOF_NOERRORUI
+                    | FOFX_EARLYFAILURE,
             )?;
             let item: IShellItem =
                 SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>)?;
@@ -571,7 +595,8 @@ mod tests {
         wait_for_scan(&mut grid);
         let active = grid.active.as_ref().unwrap();
         assert_eq!(active.project.id, project.id);
-        assert_eq!(active.layout.hidden_paths.len(), 2);
+        assert!(active.layout.is_hidden(Path::new("loose.txt")));
+        assert!(active.layout.is_hidden(Path::new("assets/nested/sample.txt")));
         assert_eq!(active.layout.cards[0].path, Path::new("visible.txt"));
         assert_eq!(active.layout.cards.len(), 1);
         assert!(active.folders.is_empty());

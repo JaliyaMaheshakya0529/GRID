@@ -79,13 +79,52 @@ pub struct Layout {
     pub next_id: u64,
     pub pan: [f32; 2],
     pub zoom: Option<f32>,
-    pub hidden_paths: HashSet<PathBuf>,
+    #[serde(flatten)]
+    pub visibility: FileVisibility,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileVisibility {
+    hidden_paths: HashSet<PathBuf>,
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    restored_files: HashSet<PathBuf>,
+}
+
+impl FileVisibility {
+    pub fn is_hidden(&self, path: &Path) -> bool {
+        !self.restored_files.contains(path)
+            && path.ancestors().any(|path| self.hidden_paths.contains(path))
+    }
+
+    pub fn hide(&mut self, path: PathBuf) {
+        self.restored_files.retain(|file| !file.starts_with(&path));
+        self.hidden_paths.insert(path);
+    }
+
+    pub fn restore_file(&mut self, path: &Path) -> bool {
+        if !self.is_hidden(path) {
+            return false;
+        }
+        self.hidden_paths.remove(path);
+        if self.is_hidden(path) {
+            self.restored_files.insert(path.to_owned());
+        }
+        true
+    }
+
+    pub fn has_restored_files_in(&self, path: &Path) -> bool {
+        self.restored_files.iter().any(|file| file.starts_with(path))
+    }
+
+    pub fn has_hidden_items(&self) -> bool {
+        !self.hidden_paths.is_empty()
+    }
 }
 
 impl Layout {
     pub fn is_hidden(&self, path: &Path) -> bool {
-        path.ancestors()
-            .any(|path| self.hidden_paths.contains(path))
+        self.visibility.is_hidden(path)
     }
 
     pub fn remove_items(&mut self, path: &Path) {
@@ -381,15 +420,21 @@ pub fn scan_scope(root: &Path, scope: &Path, excluded: &[PathBuf]) -> Snapshot {
     snapshot
 }
 
-pub fn import(project: &Project, source: &Path) -> io::Result<PathBuf> {
-    import_file(project, source, false)
+#[derive(Debug, PartialEq, Eq)]
+pub enum Imported {
+    Added(PathBuf),
+    Existing(PathBuf),
 }
 
-pub fn copy_into_project(project: &Project, source: &Path) -> io::Result<PathBuf> {
-    import_file(project, source, true)
+pub fn import(project: &Project, source: &Path) -> io::Result<Imported> {
+    import_file(project, source, None)
 }
 
-fn import_file(project: &Project, source: &Path, copy: bool) -> io::Result<PathBuf> {
+pub fn copy_into_project(project: &Project, source: &Path, visibility: &FileVisibility) -> io::Result<Imported> {
+    import_file(project, source, Some(visibility))
+}
+
+fn import_file(project: &Project, source: &Path, copy: Option<&FileVisibility>) -> io::Result<Imported> {
     if !source.is_file() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -399,7 +444,9 @@ fn import_file(project: &Project, source: &Path, copy: bool) -> io::Result<PathB
     let source = source.canonicalize()?;
     let root = project.root.canonicalize()?;
     let folder = match source.strip_prefix(&root) {
-        Ok(existing) if !copy => return Ok(existing.to_owned()),
+        Ok(existing) if copy.is_none_or(|visibility| visibility.is_hidden(existing)) => {
+            return Ok(Imported::Existing(existing.to_owned()));
+        }
         Ok(_) => source
             .parent()
             .ok_or_else(|| io::Error::other("Missing file directory"))?
@@ -463,15 +510,49 @@ fn import_file(project: &Project, source: &Path, copy: bool) -> io::Result<PathB
                 return candidate
                     .strip_prefix(&root)
                     .map(Path::to_path_buf)
+                    .map(Imported::Added)
                     .map_err(io::Error::other);
             }
             Err(failure) if failure.error.kind() == ErrorKind::AlreadyExists => {
                 temp = failure.file;
+                let relative = candidate.strip_prefix(&root).map_err(io::Error::other)?;
+                if copy.is_none_or(|visibility| visibility.is_hidden(relative))
+                    && identical_files(temp.path(), &candidate).unwrap_or(false)
+                {
+                    return Ok(Imported::Existing(relative.to_owned()));
+                }
                 counter += 1;
             }
             Err(failure) => return Err(failure.error),
         }
     }
+}
+
+fn identical_files(first: &Path, second: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    use std::os::windows::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(second)?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & 0x400 != 0
+        || fs::metadata(first)?.len() != metadata.len()
+    {
+        return Ok(false);
+    }
+    let mut first = fs::File::open(first)?;
+    let mut second = fs::File::open(second)?;
+    let mut left = [0; 8192];
+    let mut right = [0; 8192];
+    let mut remaining = metadata.len();
+    while remaining > 0 {
+        let amount = remaining.min(left.len() as u64) as usize;
+        first.read_exact(&mut left[..amount])?;
+        second.read_exact(&mut right[..amount])?;
+        if left[..amount] != right[..amount] {
+            return Ok(false);
+        }
+        remaining -= amount as u64;
+    }
+    Ok(second.read(&mut right[..1])? == 0)
 }
 
 #[cfg(test)]
@@ -488,10 +569,18 @@ mod tests {
         };
         let source = project.root.join("note.txt");
         fs::write(&source, b"original")?;
-        assert_eq!(import(&project, &source)?, Path::new("note.txt"));
-        let copy = copy_into_project(&project, &source)?;
-        assert_eq!(copy, Path::new("note (2).txt"));
-        assert_eq!(fs::read(source)?, fs::read(project.root.join(copy))?);
+        assert_eq!(
+            import(&project, &source)?,
+            Imported::Existing("note.txt".into())
+        );
+        assert_eq!(
+            copy_into_project(&project, &source)?,
+            Imported::Added("note (2).txt".into())
+        );
+        assert_eq!(
+            fs::read(source)?,
+            fs::read(project.root.join("note (2).txt"))?
+        );
         Ok(())
     }
 
@@ -548,14 +637,23 @@ mod tests {
         ] {
             let source = downloads.path().join(name);
             fs::write(&source, name)?;
-            let path = import(&project, &source)?;
-            assert_eq!(path, Path::new(folder).join(name));
+            let path = Path::new(folder).join(name);
+            assert_eq!(import(&project, &source)?, Imported::Added(path.clone()));
             assert_eq!(fs::read_to_string(project.root.join(path))?, name);
             assert!(source.is_file());
         }
         assert_eq!(
             import(&project, &downloads.path().join("photo.PNG"))?,
-            Path::new("Images").join("photo (2).PNG")
+            Imported::Existing(Path::new("Images").join("photo.PNG"))
+        );
+        fs::write(downloads.path().join("photo.PNG"), b"PHOTO.png")?;
+        assert_eq!(
+            import(&project, &downloads.path().join("photo.PNG"))?,
+            Imported::Added(Path::new("Images").join("photo (2).PNG"))
+        );
+        assert_eq!(
+            import(&project, &downloads.path().join("photo.PNG"))?,
+            Imported::Existing(Path::new("Images").join("photo (2).PNG"))
         );
         assert!(import(&project, &downloads.path().join("missing.PNG")).is_err());
         let Scan { files, errors, .. } = scan(&project.root);
@@ -579,12 +677,15 @@ mod tests {
         let Scan { files, .. } = scan(&project.root);
         assert_eq!(files, [Path::new("src").join("main.rs")]);
         assert!(!project.root.join("Imports").exists());
-        assert_eq!(import(&project, &main)?, files[0]);
+        assert_eq!(
+            import(&project, &main)?,
+            Imported::Existing(files[0].clone())
+        );
         let source = source_dir.path().join("sample.png");
         fs::write(&source, b"sample")?;
         assert_eq!(
             import(&project, &source)?,
-            Path::new("Imports").join("Images").join("sample.png")
+            Imported::Added(Path::new("Imports").join("Images").join("sample.png"))
         );
         assert_eq!(fs::read_to_string(main)?, "fn main() {}");
         assert!(new_project(project_dir.path(), "..").is_err());

@@ -10,16 +10,201 @@ use windows::{
 };
 
 fn raster(path: &Path) -> Option<DynamicImage> {
-    let mut reader = image::ImageReader::open(path)
+    let reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
         .ok()?;
+    decode(reader, 12000)
+}
+
+fn decode(
+    mut reader: image::ImageReader<impl std::io::BufRead + std::io::Seek>,
+    dimension: u32,
+) -> Option<DynamicImage> {
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(12000);
-    limits.max_image_height = Some(12000);
+    limits.max_image_width = Some(dimension);
+    limits.max_image_height = Some(dimension);
     limits.max_alloc = Some(128 << 20);
     reader.limits(limits);
     reader.decode().ok()
+}
+
+pub(super) fn decode_embedded(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+) -> Option<DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    if let Some(format) = format {
+        reader.set_format(format);
+    } else {
+        reader = reader.with_guessed_format().ok()?;
+        if !matches!(
+            reader.format()?,
+            image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Bmp
+        ) {
+            return None;
+        }
+    }
+    decode(reader, 4096)
+}
+
+fn zip_preview(path: &Path, extension: &str) -> Option<DynamicImage> {
+    let names: &[&str] = match extension {
+        "kra" | "ora" => &["preview.png", "Thumbnails/thumbnail.png", "mergedimage.png"],
+        "odt" | "ods" | "odp" | "odg" => &["Thumbnails/thumbnail.png"],
+        "docx" | "xlsx" | "pptx" | "docm" | "xlsm" | "pptm" => &[
+            "docProps/thumbnail.jpeg",
+            "docProps/thumbnail.png",
+            "docProps/thumbnail.jpg",
+        ],
+        "zip" | "cbz" => &[],
+        _ => return None,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let max = 16 << 20;
+    let cover = if extension == "cbz" {
+        archive
+            .file_names()
+            .filter(|name| {
+                let extension = crate::storage::extension(Path::new(name));
+                matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp")
+                    && !name.starts_with("__MACOSX/")
+            })
+            .min()
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    for name in names.iter().copied().chain(cover.as_deref()) {
+        let Ok(entry) = archive.by_name(name) else {
+            continue;
+        };
+        if entry.size() > max {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if entry.take(max + 1).read_to_end(&mut bytes).is_ok()
+            && bytes.len() as u64 <= max
+            && let Some(image) = decode_embedded(&bytes, None)
+        {
+            return Some(image);
+        }
+    }
+    if extension != "zip" {
+        return None;
+    }
+    let mut contents = format!("ZIP · {} entries", archive.len());
+    let mut listed = 0;
+    for index in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(index) else {
+            continue;
+        };
+        if entry.is_file() {
+            contents.push('\n');
+            contents.extend(entry.name().chars().filter(|c| !c.is_control()).take(30));
+            listed += 1;
+            if listed == 6 {
+                break;
+            }
+        }
+    }
+    Some(page(&contents))
+}
+
+fn svg(path: &Path) -> Option<DynamicImage> {
+    use resvg::{tiny_skia, usvg};
+    let file = std::fs::File::open(path).ok()?;
+    let mut input: Box<dyn Read> = if crate::storage::extension(path) == "svgz" {
+        Box::new(flate2::read::GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    let max = 4 << 20;
+    let mut bytes = Vec::new();
+    input.by_ref().take(max + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max || bytes.starts_with(&[0x1f, 0x8b]) {
+        return None;
+    }
+    static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    let mut options = usvg::Options {
+        fontdb: FONTS
+            .get_or_init(|| {
+                let mut fonts = usvg::fontdb::Database::new();
+                fonts.load_font_data(epaint_default_fonts::UBUNTU_LIGHT.to_vec());
+                fonts.load_font_data(epaint_default_fonts::HACK_REGULAR.to_vec());
+                if let Some(windows) = std::env::var_os("WINDIR") {
+                    let directory = std::path::PathBuf::from(windows).join("Fonts");
+                    for name in [
+                        "arial.ttf",
+                        "arialbd.ttf",
+                        "segoeui.ttf",
+                        "times.ttf",
+                        "consola.ttf",
+                    ] {
+                        if let Ok(file) = std::fs::File::open(directory.join(name)) {
+                            let mut font = Vec::new();
+                            if file.take((4 << 20) + 1).read_to_end(&mut font).is_ok()
+                                && font.len() <= 4 << 20
+                            {
+                                fonts.load_font_data(font);
+                            }
+                        }
+                    }
+                }
+                fonts.set_sans_serif_family("Ubuntu");
+                fonts.set_serif_family("Times New Roman");
+                fonts.set_monospace_family("Hack");
+                std::sync::Arc::new(fonts)
+            })
+            .clone(),
+        ..Default::default()
+    };
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
+    options.image_href_resolver.resolve_data = Box::new(move |_, data, options| {
+        let reader = image::ImageReader::new(std::io::Cursor::new(data.as_slice()))
+            .with_guessed_format()
+            .ok()?;
+        let format = reader.format()?;
+        let mime = match format {
+            image::ImageFormat::Png => "image/png",
+            image::ImageFormat::Jpeg => "image/jpeg",
+            image::ImageFormat::Gif => "image/gif",
+            image::ImageFormat::WebP => "image/webp",
+            _ => return None,
+        };
+        let (width, height) = reader.into_dimensions().ok()?;
+        if width > 4096 || height > 4096 || u64::from(width) * u64::from(height) > 4_194_304 {
+            return None;
+        }
+        resolve_data(mime, data, options)
+    });
+    let tree = usvg::Tree::from_data(&bytes, &options).ok()?;
+    let size = tree.size();
+    let scale = (320. / size.width().max(size.height())).min(16.);
+    let width = (size.width() * scale).ceil().max(1.) as u32;
+    let height = (size.height() * scale).ceil().max(1.) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let mut pixels = pixmap.take();
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = u16::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for color in &mut pixel[..3] {
+                *color = ((u16::from(*color) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    Some(RgbaImage::from_raw(width, height, pixels)?.into())
 }
 
 fn pdf(path: &Path) -> Option<DynamicImage> {
@@ -142,9 +327,9 @@ fn shell(path: &Path) -> Option<DynamicImage> {
     }
 }
 
-fn excerpt(bytes: &[u8]) -> String {
+fn excerpt(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
-        return "Empty file".into();
+        return Some("Empty file".into());
     }
     let text = if bytes.starts_with(&[255, 254]) || bytes.starts_with(&[254, 255]) {
         let words: Vec<_> = bytes[2..]
@@ -171,22 +356,15 @@ fn excerpt(bytes: &[u8]) -> String {
     {
         let text = text.trim();
         if text.is_empty() {
-            return "Whitespace".into();
+            return Some("Whitespace".into());
         }
-        return text
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\t', "  ");
+        return Some(
+            text.replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .replace('\t', "  "),
+        );
     }
-    let mut out = String::from("HEX · File bytes");
-    for row in bytes.chunks(10).take(7) {
-        out.push('\n');
-        for byte in row {
-            use std::fmt::Write;
-            let _ = write!(out, "{byte:02X} ");
-        }
-    }
-    out
+    None
 }
 
 fn page(text: &str) -> DynamicImage {
@@ -229,14 +407,76 @@ fn page(text: &str) -> DynamicImage {
     img.into()
 }
 
-fn text_page(path: &Path) -> Option<DynamicImage> {
+fn format_page(extension: &str) -> DynamicImage {
+    use ab_glyph::{Font, FontRef, point};
+    let (label, accent) = match extension {
+        "blend" => ("BLEND", [250, 177, 115]),
+        "ai" => ("AI", [255, 186, 114]),
+        "zip" | "7z" | "rar" | "gz" | "tar" => ("ARCHIVE", [237, 210, 126]),
+        _ => ("FILE", [167, 202, 235]),
+    };
+    let mut image = RgbaImage::from_pixel(320, 144, image::Rgba([30, 34, 43, 255]));
+    // A folded document silhouette with an archive zipper where applicable.
+    for y in 27..117 {
+        for x in 34..101 {
+            if x + 27 < 101 || y >= 51 || x - 74 <= y - 27 {
+                let shade = if x >= 74 && y < 51 { 185 } else { 255 };
+                let zipper = label == "ARCHIVE" && (63..72).contains(&x) && y < 93 && y % 8 < 4;
+                let color = if zipper {
+                    [60, 54, 41]
+                } else {
+                    accent.map(|c| (c as u16 * shade / 255) as u8)
+                };
+                image.put_pixel(x, y, image::Rgba([color[0], color[1], color[2], 255]));
+            }
+        }
+    }
+    let format = extension.chars().take(9).collect::<String>().to_uppercase();
+    let text = if format.is_empty() { label } else { &format };
+    let font = FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR).unwrap();
+    for (index, c) in text.chars().take(9).enumerate() {
+        if let Some(glyph) = font.outline_glyph(
+            font.glyph_id(c)
+                .with_scale_and_position(30., point(120. + index as f32 * 18., 82.)),
+        ) {
+            let min = glyph.px_bounds().min;
+            glyph.draw(|x, y, alpha| {
+                if let Some(pixel) = image.get_pixel_mut_checked(
+                    (x as i32 + min.x as i32) as u32,
+                    (y as i32 + min.y as i32) as u32,
+                ) {
+                    for (channel, target) in pixel.0.iter_mut().zip(accent) {
+                        *channel = (*channel as f32 * (1. - alpha) + target as f32 * alpha) as u8;
+                    }
+                }
+            });
+        }
+    }
+    image.into()
+}
+
+fn text_page(path: &Path, extension: &str) -> Option<DynamicImage> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .ok()?
         .take(4096)
         .read_to_end(&mut bytes)
         .ok()?;
-    Some(page(&excerpt(&bytes)))
+    if matches!(
+        extension,
+        "blend" | "ai" | "zip" | "7z" | "rar" | "gz" | "tar"
+    ) {
+        return Some(format_page(extension));
+    }
+    Some(excerpt(&bytes).map_or_else(|| format_page(extension), |text| page(&text)))
+}
+
+fn pdf_backed(path: &Path) -> bool {
+    let mut magic = [0; 5];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"%PDF-"
 }
 
 pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
@@ -245,10 +485,21 @@ pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
         extension.as_str(),
         "txt" | "md" | "log" | "csv" | "json" | "toml" | "yaml" | "yml"
     ) {
-        text_page(path)
+        text_page(path, &extension)
     } else {
         raster(path)
-            .or_else(|| if extension == "pdf" { pdf(path) } else { None })
+            .or_else(|| match extension.as_str() {
+                "psd" | "psb" => super::photoshop_preview::load(path),
+                "svg" | "svgz" => svg(path),
+                _ => zip_preview(path, &extension),
+            })
+            .or_else(|| {
+                if extension == "pdf" || extension == "ai" && pdf_backed(path) {
+                    pdf(path)
+                } else {
+                    None
+                }
+            })
             .or_else(|| unsafe {
                 CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
                 let result = shell(path);
@@ -271,7 +522,7 @@ pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
                 ) {
                     return None;
                 }
-                text_page(path)
+                text_page(path, &extension)
             })
     }?;
     if image.width() <= width && image.height() <= height {
@@ -283,10 +534,10 @@ pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
 
 #[test]
 fn previews_content_without_relying_on_extension() {
-    assert_eq!(excerpt(b"hello\r\nworld"), "hello\nworld");
-    assert_eq!(excerpt(&[255, 254, 65, 0]), "A");
-    assert!(excerpt(&[0, 255]).contains("00 FF"));
-    assert_eq!(excerpt(&[]), "Empty file");
+    assert_eq!(excerpt(b"hello\r\nworld").as_deref(), Some("hello\nworld"));
+    assert_eq!(excerpt(&[255, 254, 65, 0]).as_deref(), Some("A"));
+    assert_eq!(excerpt(&[0, 255]), None);
+    assert_eq!(excerpt(&[]).as_deref(), Some("Empty file"));
     assert_ne!(page("A").to_rgba8(), page("B").to_rgba8());
 }
 pub fn paint(
@@ -305,6 +556,40 @@ pub fn paint(
         Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
         Color32::WHITE.gamma_multiply(fade),
     );
+}
+
+#[test]
+fn renders_embedded_design_document_and_svg_previews() {
+    use image::ImageEncoder;
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[32, 128, 220, 255], 1, 1, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    for (filename, entry) in [
+        ("design.kra", "preview.png"),
+        ("design.ora", "mergedimage.png"),
+        ("document.odt", "Thumbnails/thumbnail.png"),
+        ("slides.pptx", "docProps/thumbnail.png"),
+        ("comic.cbz", "01.png"),
+    ] {
+        let path = temp.path().join(filename);
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        archive
+            .start_file(entry, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(&png).unwrap();
+        archive.finish().unwrap();
+        assert_eq!(
+            render(&path, 80, 46).unwrap().into_raw(),
+            [32, 128, 220, 255]
+        );
+    }
+    let file = temp.path().join("thumbnail.svg");
+    std::fs::write(&file, r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="red" fill-opacity="0.5"/></svg>"#).unwrap();
+    let pixel = *render(&file, 80, 46).unwrap().get_pixel(20, 20);
+    assert_eq!(pixel.0, [255, 0, 0, 128]);
 }
 pub fn peek(ui: &mut eframe::egui::Ui, t: &eframe::egui::TextureHandle) {
     let s = t.size_vec2();

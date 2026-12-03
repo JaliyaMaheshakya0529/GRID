@@ -8,6 +8,7 @@ mod edit;
 mod inspector;
 mod motion;
 mod option_search;
+mod photoshop_preview;
 mod preview;
 use deletion::{DeleteTarget, Deletion};
 mod storage;
@@ -34,10 +35,27 @@ const CARD_SIZE: Vec2 = vec2(195.0, 112.0);
 const CELL: Vec2 = vec2(219.0, 136.0);
 const PROJECT_FILE_VERSION: u32 = 2;
 
-type ImportResult = (String, Vec<(PathBuf, std::io::Result<PathBuf>)>, [f32; 2]);
+type ImportResult = (
+    String,
+    Vec<(PathBuf, std::io::Result<storage::Imported>)>,
+    [f32; 2],
+);
 
 fn main() -> eframe::Result {
     if let Some(argument) = std::env::args_os().nth(1) {
+        if argument == "--grid-recycle-helper" {
+            match std::env::args_os()
+                .nth(2)
+                .ok_or_else(|| "Missing file path.".to_owned())
+                .and_then(|path| deletion::recycle_helper(Path::new(&path)))
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if argument == "--benchmark" {
             if let Some(folder) = std::env::args_os().nth(2) {
                 benchmark(Path::new(&folder));
@@ -719,6 +737,7 @@ impl Grid {
     ) {
         let Some(active) = &self.active else { return };
         let project = active.project.clone();
+        let paste_visibility = copy.then(|| active.layout.visibility.clone());
         let repaint = ctx.clone();
         let (sender, receiver) = mpsc::channel();
         let count = paths.len();
@@ -726,8 +745,8 @@ impl Grid {
             let results = paths
                 .into_iter()
                 .map(|path| {
-                    let result = if copy {
-                        storage::copy_into_project(&project, &path)
+                    let result = if let Some(visibility) = &paste_visibility {
+                        storage::copy_into_project(&project, &path, visibility)
                     } else {
                         storage::import(&project, &path)
                     };
@@ -752,34 +771,74 @@ impl Grid {
             Err(mpsc::TryRecvError::Disconnected) => false,
         });
         for (project, results, point) in ready {
-            let mut details = Vec::new();
-            for (i, (source, result)) in results.into_iter().enumerate() {
-                match result {
-                    Ok(path) => {
-                        if let Some(active) =
-                            self.active.as_mut().filter(|a| a.project.id == project)
-                        {
-                            if active.layout.is_hidden(&path) {
-                                details.push(format!("{} is hidden in GRID.", path.display()));
-                                continue;
-                            }
-                            let position = [
-                                point[0] + (i % 4) as f32 * CELL.x,
-                                point[1] + (i / 4) as f32 * CELL.y,
-                            ];
-                            active.add_file(path.clone(), Some(position));
-                            if ctx.style().animation_time > 0.0 {
-                                let id = active.layout.cards[active.by_path[&path]].id;
-                                active.arrivals.insert(id, Instant::now());
-                            }
-                            active.mark_edited(ctx);
+            if !self.active.as_ref().is_some_and(|active| active.project.id == project) {
+                let layout_path = self.data.join("layouts").join(format!("{project}.json"));
+                let restored = (|| -> std::io::Result<()> {
+                    let mut layout: Layout = storage::load(&layout_path)?;
+                    let mut changed = false;
+                    for (_, result) in &results {
+                        if let Ok(storage::Imported::Added(path) | storage::Imported::Existing(path)) = result {
+                            changed |= layout.visibility.restore_file(path);
                         }
-                        details.push(format!("Added {}", path.display()));
                     }
-                    Err(error) => details.push(format!(
-                        "{}: {error}",
-                        source.file_name().unwrap_or_default().to_string_lossy()
-                    )),
+                    if changed {
+                        storage::save(&layout_path, &layout)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = restored {
+                    self.status = format!("Could not restore files in the project's canvas: {error}");
+                }
+                continue;
+            }
+            let mut details = Vec::new();
+            let mut highlight = Vec::new();
+            for (i, (source, result)) in results.into_iter().enumerate() {
+                let (path, added) = match result {
+                    Ok(storage::Imported::Existing(path)) => (path, false),
+                    Ok(storage::Imported::Added(path)) => (path, true),
+                    Err(error) => {
+                        details.push(format!("{}: {error}", source.file_name().unwrap_or_default().to_string_lossy()));
+                        continue;
+                    }
+                };
+                let active = self.active.as_mut().expect("Import project is active");
+                let full_path = active.project.root.join(&path);
+                if !full_path.is_file() {
+                    details.push(format!("{} is no longer available in the project.", path.display()));
+                    continue;
+                }
+                let unhidden = active.layout.visibility.restore_file(&path);
+                let indexed = active.by_path.get(&path).copied();
+                let was_missing = indexed.is_some_and(|index| !active.layout.cards[index].present);
+                let position = (indexed.is_none() && (added || unhidden)).then_some([
+                    point[0] + (i % 4) as f32 * CELL.x,
+                    point[1] + (i / 4) as f32 * CELL.y,
+                ]);
+                active.add_file(path.clone(), position);
+                let id = active.layout.cards[active.by_path[&path]].id;
+                let restored = unhidden || was_missing;
+                if added || restored {
+                    active.mark_edited(ctx);
+                    if ctx.style().animation_time > 0.0 {
+                        active.arrivals.insert(id, Instant::now());
+                    }
+                    self.thumbnails.invalidate(&full_path);
+                } else if indexed.is_none() {
+                    active.mark_dirty(ctx);
+                }
+                if restored || !added {
+                    highlight.push(id);
+                }
+                let message = if restored && !added { "Restored to GRID:" }
+                    else if added { "Added" }
+                    else { "Already in this project:" };
+                details.push(format!("{message} {}", path.display()));
+            }
+            if let Some(&first) = highlight.first() {
+                self.select_card(first, true, false);
+                if let Some(active) = &mut self.active {
+                    active.selection.extend(highlight);
                 }
             }
             self.status = details.join("  •  ");
@@ -2043,7 +2102,7 @@ impl eframe::App for Grid {
         self.details(ctx, content);
         self.dialogs(ctx);
         self.option_search_dialog(ctx);
-        self.delete_dialog(ctx, frame);
+        self.delete_dialog(ctx);
         self.thumbnails.submit();
         self.surfaces.finish(ctx);
         chrome::window_frame(ctx, self.theme, frame, caption);
@@ -2369,6 +2428,40 @@ mod tests {
         wait_pixels(&preview::render(&file, 80, 46).unwrap());
         fs::write(&file, "other line")?;
         wait_pixels(&preview::render(&file, 80, 46).unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_import_focuses_existing_card_without_repositioning() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let ctx = egui::Context::default();
+        let mut grid = Grid::open(temp.path().join("data"), &ctx, Instant::now())?;
+        grid.add_project(root.clone(), false, &ctx);
+        let active = grid.active.as_mut().unwrap();
+        active.add_file("notes.txt".into(), Some([100., 200.]));
+        let id = active.layout.cards[0].id;
+        let project = active.project.id.clone();
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send((
+                project,
+                vec![(
+                    root.join("notes.txt"),
+                    Ok(storage::Imported::Existing("notes.txt".into())),
+                )],
+                [0., 0.],
+            ))
+            .unwrap();
+        grid.imports.push(receiver);
+        grid.finish_imports(&ctx);
+        let active = grid.active.as_ref().unwrap();
+        assert_eq!(active.layout.cards.len(), 1);
+        assert_eq!(active.layout.cards[0].point, [100., 200.]);
+        assert_eq!(active.selected, Some(id));
+        assert_eq!(grid.center_on, Some(id));
+        assert!(grid.status.contains("Already in this project"));
         Ok(())
     }
 

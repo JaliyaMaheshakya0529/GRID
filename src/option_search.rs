@@ -123,7 +123,7 @@ impl Grid {
             OptionAction::Restore => self
                 .active
                 .as_ref()
-                .is_some_and(|active| !active.layout.hidden_paths.is_empty()),
+                .is_some_and(|active| active.layout.visibility.has_hidden_items()),
             _ => true,
         }
     }
@@ -145,14 +145,14 @@ impl Grid {
             OptionAction::Restore => {
                 if let Some(active) = &mut self.active {
                     let mut layout = active.layout.clone();
-                    layout.hidden_paths.clear();
+                    layout.visibility = Default::default();
                     let path = self
                         .data
                         .join("layouts")
                         .join(format!("{}.json", active.project.id));
                     match storage::save(&path, &layout) {
                         Ok(()) => {
-                            active.activity |= !active.layout.hidden_paths.is_empty();
+                            active.activity |= active.layout.visibility.has_hidden_items();
                             active.layout = layout;
                             active.dirty_at = None;
                             active.restart_scan(ctx);
