@@ -258,7 +258,7 @@ impl Grid {
                         egui::Label::new(
                             egui::RichText::new(card.path.to_string_lossy()).color(theme.muted),
                         )
-                        .truncate(),
+                        .wrap(),
                     );
                     ui.separator();
                     if let Some(editor) = &mut self.preview_editor {
@@ -272,7 +272,7 @@ impl Grid {
                                     egui::TextEdit::multiline(&mut editor.draft)
                                         .font(egui::TextStyle::Monospace)
                                         .text_color(theme.text)
-                                        .hint_text("Start typing…")
+                                        .hint_text("Start typing")
                                         .margin(egui::Margin::same(8))
                                         .desired_width(bounds.x)
                                         .desired_rows(12),
@@ -333,7 +333,7 @@ impl Grid {
                         ui.painter().text(
                             rect.center() + egui::vec2(0., 16.),
                             egui::Align2::CENTER_CENTER,
-                            "Loading preview…",
+                            "Loading preview",
                             egui::FontId::proportional(theme.body_size),
                             theme.muted,
                         );
@@ -666,7 +666,7 @@ fn loading_preview_keeps_actions_below_the_preview_area() -> io::Result<()> {
     };
 
     let _ = paint(&mut grid);
-    check_footer(paint(&mut grid), "Loading preview…");
+    check_footer(paint(&mut grid), "Loading preview");
     grid.preview_loading = Some((file.clone(), Instant::now() - LOADING_NOTICE_DELAY));
     check_footer(paint(&mut grid), "Still loading preview");
     grid.thumbnails.submit();

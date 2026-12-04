@@ -453,6 +453,8 @@ pub fn scan_scope(root: &Path, scope: &Path, excluded: &[PathBuf]) -> Snapshot {
 pub enum Imported {
     Added(PathBuf),
     Existing(PathBuf),
+    Replaced(PathBuf),
+    Ignored,
 }
 
 pub fn import(project: &Project, source: &Path) -> io::Result<Imported> {
@@ -596,7 +598,7 @@ fn copy_to_folder(
     }
 }
 
-fn identical_files(first: &Path, second: &Path) -> io::Result<bool> {
+pub(super) fn identical_files(first: &Path, second: &Path) -> io::Result<bool> {
     use std::io::Read;
     use std::os::windows::fs::MetadataExt;
     let metadata = fs::symlink_metadata(second)?;

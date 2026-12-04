@@ -400,7 +400,7 @@ pub fn dialog_header(
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.set_width(title_width);
-                        ui.add(egui::Label::new(heading(theme, title, 22.0)).truncate());
+                        ui.add(egui::Label::new(heading(theme, title, 22.0)).wrap());
                     },
                 );
                 chrome_button(ui, theme, Icon::Close, close_label, false, close_enabled)
@@ -598,6 +598,7 @@ pub fn fit_line(
 ) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, tint, width.max(1.0));
     job.wrap.max_rows = 1;
+    job.wrap.overflow_character = None;
     job.wrap.break_anywhere = true;
     painter.layout_job(job)
 }

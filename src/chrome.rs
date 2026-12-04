@@ -6,7 +6,6 @@ const TITLE_BAR_HEIGHT: f32 = 44.0;
 const TITLE_BAR_PADDING: f32 = 4.0;
 const WINDOW_CONTROLS_WIDTH: f32 = 138.0;
 const CAPTION_BOUNDS: *const u16 = windows_sys::w!("GridCaptionBounds");
-const TOUCHPAD_SCROLL: *const u16 = windows_sys::w!("GridTouchpadScroll");
 
 fn is_maximized(ctx: &egui::Context) -> bool {
     ctx.input(|input| input.viewport().maximized.unwrap_or_default())
@@ -207,7 +206,6 @@ unsafe extern "system" fn frame_hit_test(
         Foundation::{POINT, RECT},
         Graphics::Gdi::ScreenToClient,
         UI::{
-            Input::{GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -254,33 +252,12 @@ unsafe extern "system" fn frame_hit_test(
         } else if message == WM_DPICHANGED {
             let scale = (wparam as u16) as f32 / 96.0;
             SetWindowSubclass(hwnd, Some(frame_hit_test), id, scale.to_bits() as usize);
-        } else if message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL {
-            let mut input = INPUT_MESSAGE_SOURCE::default();
-            if GetCurrentInputMessageSource(&mut input) != 0 && input.deviceType == IMDT_TOUCHPAD {
-                SetPropW(hwnd, TOUCHPAD_SCROLL, 1_usize as _);
-            } else {
-                RemovePropW(hwnd, TOUCHPAD_SCROLL);
-            }
         } else if message == WM_NCDESTROY {
             RemovePropW(hwnd, CAPTION_BOUNDS);
-            RemovePropW(hwnd, TOUCHPAD_SCROLL);
             RemoveWindowSubclass(hwnd, Some(frame_hit_test), id);
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
     }
-}
-
-pub(super) fn precision_scroll(frame: &eframe::Frame) -> bool {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetPropW;
-    let Ok(handle) = frame.window_handle() else {
-        return false;
-    };
-    let RawWindowHandle::Win32(window) = handle.as_raw() else {
-        return false;
-    };
-    // This flag is set by the window's own native mouse-wheel messages.
-    !unsafe { GetPropW(window.hwnd.get() as _, TOUCHPAD_SCROLL) }.is_null()
 }
 
 impl Grid {
@@ -367,19 +344,19 @@ impl Grid {
                         self.edit_menu_open = edit.inner.is_some();
                         ui.menu_button("View", |ui| self.view_menu(ui));
                         let help = ui.menu_button("Help", |ui| {
-                            if ui.button("Command palette…    Ctrl+Shift+P").clicked() {
+                            if ui.button("Command palette    Ctrl+Shift+P").clicked() {
                                 ui.close();
                                 self.show_option_search();
                             }
                             ui.separator();
-                            if ui.button("Keyboard shortcuts…").clicked() {
+                            if ui.button("Keyboard shortcuts").clicked() {
                                 ui.close();
                                 self.open_preferences(ctx);
                             }
                             ui.separator();
                             ui.label("Box select   Left-drag on empty canvas");
                             ui.label("Pan   Middle-drag or scroll with two fingers");
-                            ui.label("Zoom   Mouse wheel or pinch");
+                            ui.label("Zoom   Ctrl+scroll or pinch");
                             ui.label("Connect files   Shift + right-drag");
                             ui.label("Cut connections   Ctrl + right-drag");
                             ui.label("Item actions   Right-click");
@@ -450,7 +427,7 @@ impl Grid {
             self.pick_files_to_import();
         }
         if self.active.is_some() {
-            if ui.button("Rearrange items…").clicked() {
+            if ui.button("Rearrange items").clicked() {
                 ui.close();
                 self.review_organization(false);
             }
@@ -549,10 +526,12 @@ impl Grid {
             self.projects_hover = false;
         }
         let origin = rail.response.rect.right_top();
-        let size = vec2(
-            self.sidebar_width.unwrap_or(theme.sidebar_width),
-            rail.response.rect.height(),
-        );
+        let max_width = (ctx.content_rect().width() - theme.rail_width - 340.0).clamp(210.0, 520.0);
+        let width = self
+            .sidebar_width
+            .unwrap_or(theme.sidebar_width)
+            .clamp(175.0, max_width);
+        let size = vec2(width, rail.response.rect.height());
         let bounds = Rect::from_min_size(origin, size);
         let bridge = Rect::from_min_max(
             projects_button.min,
@@ -592,11 +571,6 @@ impl Grid {
         if progress <= 0.0 {
             return;
         }
-        let max_width = (ctx.content_rect().width() - theme.rail_width - 340.0).clamp(210.0, 520.0);
-        let width = self
-            .sidebar_width
-            .unwrap_or(theme.sidebar_width)
-            .clamp(175.0, max_width);
         if progress >= 1.0 {
             let resize = if self.keyboard_available(ctx) {
                 ctx.input_mut(|i| {
@@ -619,7 +593,16 @@ impl Grid {
                 let target = (width + resize).clamp(175.0, max_width);
                 target..=target
             };
-            let panel = egui::SidePanel::left("projects")
+            let panel_id = egui::Id::new("projects-panel");
+            let mouse_resizing = ctx
+                .read_response(panel_id.with("__resize"))
+                .is_some_and(|response| response.dragged());
+            // Restore the preferred width when a narrow window temporarily clamps it.
+            if let Some(mut state) = egui::containers::panel::PanelState::load(ctx, panel_id) {
+                state.rect.max.x = state.rect.min.x + width;
+                ctx.data_mut(|data| data.insert_persisted(panel_id, state));
+            }
+            let panel = egui::SidePanel::left("projects-panel")
                 .resizable(true)
                 .show_separator_line(false)
                 .default_width(width)
@@ -629,8 +612,13 @@ impl Grid {
                         .fill(theme.panel)
                         .inner_margin(Margin::symmetric(14, 10)),
                 )
-                .show(ctx, |ui| self.project_sidebar_contents(ui));
-            self.sidebar_width = Some(panel.response.rect.width());
+                .show(ctx, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    self.project_sidebar_contents(ui);
+                });
+            if mouse_resizing || resize != 0.0 {
+                self.sidebar_width = Some(panel.response.rect.width());
+            }
         } else {
             let slide = progress;
             egui::SidePanel::left("projects-slide")
@@ -639,6 +627,7 @@ impl Grid {
                 .exact_width(width * slide)
                 .frame(egui::Frame::new().fill(theme.panel))
                 .show(ctx, |ui| {
+                    ui.set_min_width(ui.available_width());
                     let visible = ui.max_rect();
                     let full = Rect::from_min_max(
                         pos2(visible.right() - width + 14.0, visible.top() + 10.0),
@@ -968,6 +957,7 @@ mod tests {
             collapsed < opening && opening < reopened,
             "{collapsed} → {opening} → {reopened}"
         );
+        assert!((expanded - collapsed - grid.theme.sidebar_width).abs() < 1.0);
         assert!((reopened - expanded).abs() < 1.0);
         Ok(())
     }

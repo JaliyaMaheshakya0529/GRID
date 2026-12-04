@@ -161,7 +161,7 @@ impl Grid {
                             for index in rows {
                                 if let DeleteTarget::Item { path, .. } = &state.targets[index] {
                                     let path = path.to_string_lossy();
-                                    ui.add_sized([ui.available_width(), 20.], egui::Label::new(path.as_ref()).truncate())
+                                    ui.add_sized([ui.available_width(), 20.], egui::Label::new(path.as_ref()).wrap())
                                         .on_hover_text(path.as_ref());
                                 }
                             }
@@ -186,7 +186,7 @@ impl Grid {
             if busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Waiting for Windows…");
+                    ui.label("Waiting for Windows");
                 });
                 return (false, false);
             }

@@ -170,7 +170,7 @@ impl Grid {
                         .size(11.0)
                         .color(theme.muted),
                 )
-                .truncate(),
+                .wrap(),
             )
             .on_hover_text(relative.display().to_string());
         }
@@ -330,7 +330,7 @@ fn connection_rows(
                                 [name_width, 30.0],
                                 egui::Label::new(card.name())
                                     .halign(egui::Align::Min)
-                                    .truncate()
+                                    .wrap()
                                     .sense(egui::Sense::click()),
                             )
                             .on_hover_text("Show connected file on canvas")

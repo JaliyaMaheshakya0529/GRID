@@ -164,7 +164,7 @@ struct Active {
     fading_wires: Vec<(u64, u64, Instant)>,
     arrivals: HashMap<u64, Instant>,
     camera: Option<CameraTransition>,
-    scroll_pans: bool,
+    rename_group: Option<(usize, String, bool)>,
     middle_pan: bool,
     marquee: Option<(Pos2, bool)>,
 }
@@ -214,7 +214,7 @@ impl Active {
             fading_wires: Vec::new(),
             arrivals: HashMap::new(),
             camera: None,
-            scroll_pans: false,
+            rename_group: None,
             middle_pan: false,
             marquee: None,
         };
@@ -520,6 +520,11 @@ struct Grid {
     export_handoff: Option<(PathBuf, u64)>,
     export_release: Option<Pos2>,
     status: String,
+    conflicts: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::VecDeque<(PathBuf, PathBuf, mpsc::Sender<organization::Decision>)>,
+        >,
+    >,
     imports: Vec<Receiver<ImportResult>>,
     thumbnails: Thumbnails,
     app_accents: app_accent::AppAccents,
@@ -604,6 +609,7 @@ impl Grid {
             export_handoff: None,
             export_release: None,
             status: String::new(),
+            conflicts: Default::default(),
             imports: Vec::new(),
             thumbnails,
             app_accents: Default::default(),
@@ -770,23 +776,114 @@ impl Grid {
         let Some(active) = &self.active else { return };
         let project = active.project.clone();
         let moving = std::mem::take(&mut self.move_import);
-        let paste_visibility = copy.then(|| active.layout.visibility.clone());
+        let visibility = active.layout.visibility.clone();
+        let paste_visibility = copy.then(|| visibility.clone());
         let repaint = ctx.clone();
         let (sender, receiver) = mpsc::channel();
+        let known_files: Vec<_> = active.by_path.keys().cloned().collect();
+        let conflicts = std::sync::Arc::downgrade(&self.conflicts);
         let count = paths.len();
         std::thread::spawn(move || {
+            static TRANSFER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = TRANSFER.lock().unwrap_or_else(|p| p.into_inner());
             let results = paths
                 .into_iter()
                 .map(|path| {
-                    let result = if moving {
-                        organization::move_item(&project, &path, false)
-                    } else if path.is_dir() {
-                        organization::copy_folder(&project, &path)
-                    } else if let Some(visibility) = &paste_visibility {
-                        storage::copy_into_project(&project, &path, visibility)
-                    } else {
-                        storage::import(&project, &path)
-                    };
+                    let result = (|| -> std::io::Result<storage::Imported> {
+                        if path.is_file() {
+                            let root = project.root.canonicalize()?;
+                            let src = path.canonicalize()?;
+                            let relative = src.strip_prefix(&root).ok();
+                            let dest = if relative.is_some() {
+                                src.clone()
+                            } else {
+                                let base = if project.managed {
+                                    root.clone()
+                                } else {
+                                    root.join("Imports")
+                                };
+                                base.join(storage::category(&src)).join(
+                                    src.file_name()
+                                        .ok_or_else(|| std::io::Error::other("Missing name"))?,
+                                )
+                            };
+                            let dest = if dest.exists() {
+                                dest
+                            } else {
+                                known_files
+                                    .iter()
+                                    .filter(|rel| {
+                                        rel.file_name()
+                                            .zip(src.file_name())
+                                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                                    })
+                                    .map(|rel| root.join(rel))
+                                    .find(|candidate| {
+                                        storage::identical_files(&src, candidate).unwrap_or(false)
+                                    })
+                                    .unwrap_or(dest)
+                            };
+                            if dest.exists()
+                                && (moving
+                                    || copy
+                                    || !dest
+                                        .strip_prefix(&root)
+                                        .is_ok_and(|rel| visibility.is_hidden(rel)))
+                            {
+                                // Windows may resolve a differently cased name to the same file.
+                                let dest = dest.canonicalize().ok()
+                                    .filter(|canonical|canonical.as_os_str().eq_ignore_ascii_case(dest.as_os_str()))
+                                    .unwrap_or(dest);
+                                let read_stamp = |path: &Path| fs::metadata(path).ok()
+                                    .and_then(|metadata| storage::FileStamp::from_metadata(&metadata));
+                                let incoming_stamp = read_stamp(&src);
+                                let existing_stamp = read_stamp(&dest);
+                                let (tx, rx) = mpsc::channel();
+                                let queue = conflicts.upgrade().ok_or_else(||std::io::Error::other("Workspace closed"))?;
+                                queue.lock().unwrap().push_back((src.clone(), dest.clone(), tx));
+                                drop(queue);
+                                repaint.request_repaint();
+                                let rel = dest
+                                    .strip_prefix(&root)
+                                    .map_err(std::io::Error::other)?
+                                    .to_owned();
+                                match rx.recv().map_err(std::io::Error::other)? {
+                                    organization::Decision::Ignore => {
+                                        return Ok(storage::Imported::Ignored);
+                                    }
+                                    organization::Decision::Replace => {
+                                        if dest == src { return Ok(storage::Imported::Ignored); }
+                                        if incoming_stamp.is_none() || existing_stamp.is_none()
+                                            || incoming_stamp != read_stamp(&src) || existing_stamp != read_stamp(&dest)
+                                            || path.canonicalize()? != src {
+                                            return Err(std::io::Error::other("A file changed during the comparison. Retry to review the current files."));
+                                        }
+                                        organization::replace_file(&root, &path, &dest, moving)?;
+                                        return Ok(storage::Imported::Replaced(rel));
+                                    }
+                                    organization::Decision::Both
+                                        if relative.is_some() || !moving =>
+                                    {
+                                        return storage::copy_into_project(
+                                            &project,
+                                            &path,
+                                            &Default::default(),
+                                        );
+                                    }
+                                    organization::Decision::Both => {}
+                                }
+                            }
+                        }
+                        if moving {
+                            organization::move_item(&project, &path, false)
+                        } else if path.is_dir() {
+                            organization::copy_folder(&project, &path)
+                        } else if let Some(visibility) = &paste_visibility {
+                            storage::copy_into_project(&project, &path, visibility)
+                        } else {
+                            storage::import(&project, &path)
+                        }
+                    })();
                     (path, result)
                 })
                 .collect();
@@ -794,7 +891,7 @@ impl Grid {
             repaint.request_repaint();
         });
         self.imports.push(receiver);
-        self.status = format!("Importing {count} file(s)…");
+        self.status = format!("Importing {count} file(s)");
     }
 
     fn finish_imports(&mut self, ctx: &egui::Context) {
@@ -819,7 +916,9 @@ impl Grid {
                     let mut changed = false;
                     for (_, result) in &results {
                         if let Ok(
-                            storage::Imported::Added(path) | storage::Imported::Existing(path),
+                            storage::Imported::Added(path)
+                            | storage::Imported::Existing(path)
+                            | storage::Imported::Replaced(path),
                         ) = result
                         {
                             changed |= layout.visibility.restore_file(path);
@@ -839,9 +938,17 @@ impl Grid {
             let mut details = Vec::new();
             let mut highlight = Vec::new();
             for (i, (source, result)) in results.into_iter().enumerate() {
-                let (path, added) = match result {
-                    Ok(storage::Imported::Existing(path)) => (path, false),
-                    Ok(storage::Imported::Added(path)) => (path, true),
+                let (path, added, replaced) = match result {
+                    Ok(storage::Imported::Existing(path)) => (path, false, false),
+                    Ok(storage::Imported::Added(path)) => (path, true, false),
+                    Ok(storage::Imported::Replaced(path)) => (path, false, true),
+                    Ok(storage::Imported::Ignored) => {
+                        details.push(format!(
+                            "Skipped {}",
+                            source.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                        continue;
+                    }
                     Err(error) => {
                         details.push(format!(
                             "{}: {error}",
@@ -873,7 +980,7 @@ impl Grid {
                 active.add_file(path.clone(), position);
                 let id = active.layout.cards[active.by_path[&path]].id;
                 let restored = unhidden || was_missing;
-                if added || restored {
+                if added || restored || replaced {
                     active.mark_edited(ctx);
                     if ctx.style().animation_time > 0.0 {
                         active.arrivals.insert(id, Instant::now());
@@ -885,7 +992,9 @@ impl Grid {
                 if restored || !added {
                     highlight.push(id);
                 }
-                let message = if restored && !added {
+                let message = if replaced {
+                    "Replaced"
+                } else if restored && !added {
                     "Restored to GRID:"
                 } else if added {
                     "Added"
@@ -1395,30 +1504,8 @@ impl Grid {
                 zoom = target_zoom;
             }
         }
-        let (scroll, pinch, wheel) = ctx.input(|input| {
-            let wheel = input.events.iter().rev().find_map(|event| match event {
-                egui::Event::MouseWheel {
-                    unit, modifiers, ..
-                } => Some(modifiers.shift || matches!(unit, egui::MouseWheelUnit::Point)),
-                _ => None,
-            });
-            (input.smooth_scroll_delta, input.zoom_delta(), wheel)
-        });
-        if let Some(pan) = wheel {
-            active.scroll_pans = pan || chrome::precision_scroll(frame);
-        }
-        let pan_scroll = active.scroll_pans;
-        let scroll_pan = if pan_scroll {
-            scroll
-        } else {
-            vec2(scroll.x, 0.0)
-        };
-        let wheel_zoom = if pan_scroll {
-            1.0
-        } else {
-            (scroll.y * 0.003).exp()
-        };
-        let scroll_zoom = pinch * wheel_zoom;
+        let (scroll_pan, scroll_zoom) =
+            ctx.input(|input| (input.smooth_scroll_delta, input.zoom_delta()));
         let (middle_press, middle_held, pointer_delta) = ctx.input(|input| {
             let press = input.events.iter().find_map(|event| match event {
                 egui::Event::PointerButton {
@@ -1600,6 +1687,7 @@ impl Grid {
                 }
             }
         }
+        active.move_dragged_group(ui, zoom);
         // Move the model before painting cards or wires so they share the same frame.
         if let Some(dragged) = ctx
             .dragged_id()
@@ -1753,12 +1841,12 @@ impl Grid {
         design::canvas_background(theme, &painter, rect, pan, zoom);
         let group_bounds = active.group_bounds(zoom, &card_rect);
         active.paint_group_frames(&painter, &group_bounds, theme);
-        let endpoint = |id: u64, index: usize| {
-            collapsed.get(&id).map_or_else(
-                || card_rect(&active.layout.cards[index]),
-                |&group| group_bounds[group].header,
-            )
+        let endpoint = |card: &Card| {
+            collapsed
+                .get(&card.id)
+                .map_or_else(|| card_rect(card), |&group| group_bounds[group].header)
         };
+        let mut bundled = HashSet::new();
         let mut severed = Vec::new();
         for wire in &active.layout.wires {
             let Some((&from, &to)) = active.by_id.get(&wire.from).zip(active.by_id.get(&wire.to))
@@ -1771,10 +1859,25 @@ impl Grid {
             {
                 continue;
             }
-            let points = connections::curve(endpoint(wire.from, from), endpoint(wire.to, to));
+            let points = connections::curve(
+                endpoint(&active.layout.cards[from]),
+                endpoint(&active.layout.cards[to]),
+            );
             if connections::crosses(points, &cuts) {
                 severed.push((wire.from, wire.to));
                 continue;
+            }
+            if collapsed.contains_key(&wire.from) || collapsed.contains_key(&wire.to) {
+                let key = |id| {
+                    collapsed
+                        .get(&id)
+                        .map_or((false, id), |&g| (true, g as u64))
+                };
+                let mut ends = [key(wire.from), key(wire.to)];
+                ends.sort();
+                if !bundled.insert(ends) {
+                    continue;
+                }
             }
             let [start, _, _, end] = points;
             if !rect.intersects(Rect::from_two_pos(start, end).expand(100.0)) {
@@ -1841,8 +1944,8 @@ impl Grid {
                 return false;
             };
             let [a, b, c, d] = connections::curve(
-                card_rect(&active.layout.cards[a]),
-                card_rect(&active.layout.cards[b]),
+                endpoint(&active.layout.cards[a]),
+                endpoint(&active.layout.cards[b]),
             );
             let reach = 0.5 * (1. - t) * (1. - t);
             for [p, q, r, s] in [[a, b, c, d], [d, c, b, a]] {
@@ -2398,7 +2501,7 @@ impl Grid {
                     ui.set_width(390.0);
                     let close =
                         design::dialog_header(ui, theme, "New project", "Close new project", true);
-                    let existing = ui.button("Open existing folder…").clicked();
+                    let existing = ui.button("Open existing folder").clicked();
                     ui.separator();
                     ui.label("Project name");
                     let field =
@@ -2425,10 +2528,8 @@ impl Grid {
                             .as_deref()
                             .map(|path| path.display().to_string());
                         let caption = location.as_deref().unwrap_or("No folder selected");
-                        ui.add(
-                            egui::Label::new(RichText::new(caption).color(theme.muted)).truncate(),
-                        )
-                        .on_hover_text(caption);
+                        ui.add(egui::Label::new(RichText::new(caption).color(theme.muted)).wrap())
+                            .on_hover_text(caption);
                     });
                     if let Some(error) = &project.error {
                         ui.colored_label(theme.danger, error);
@@ -2491,7 +2592,9 @@ impl eframe::App for Grid {
                 ctx.stop_dragging();
                 if primary_button_down() {
                     let drag_image = self.thumbnails.drag_image(&path);
-                    if let Err(error) = file_drag(frame, path, drag_image) {
+                    if let Err(error) =
+                        file_drag(frame, path, drag_image, ctx.input(|i| i.modifiers.shift))
+                    {
                         self.status = error;
                     }
                 }
@@ -2558,7 +2661,7 @@ impl eframe::App for Grid {
                                 ui,
                                 theme,
                                 &mut self.file_query,
-                                "Find files by name, type, or path…",
+                                "Find files by name, type, or path",
                             );
                             if self.folder_view {
                                 self.folder_rows(ui);
@@ -2574,6 +2677,8 @@ impl eframe::App for Grid {
             .inner;
         self.details(ctx, content);
         self.dialogs(ctx);
+        self.conflict_dialog(ctx);
+        self.rename_group_dialog(ctx);
         self.organization_dialog(ctx);
         self.option_search_dialog(ctx);
         self.delete_dialog(ctx);
@@ -2666,6 +2771,7 @@ fn file_drag(
     frame: &eframe::Frame,
     path: PathBuf,
     thumbnail: Option<Vec<u8>>,
+    moving: bool,
 ) -> Result<(), String> {
     if !path.is_file() {
         return Err("The file is no longer available.".into());
@@ -2676,7 +2782,11 @@ fn file_drag(
         drag::Image::Raw(thumbnail.unwrap_or_else(|| include_bytes!("drag-icon.png").to_vec())),
         |_, _| {},
         drag::Options {
-            mode: drag::DragMode::Copy,
+            mode: if moving {
+                drag::DragMode::Move
+            } else {
+                drag::DragMode::Copy
+            },
             ..Default::default()
         },
     )
@@ -3270,5 +3380,56 @@ fn canvas_left_drag_selects_and_middle_drag_pans_over_cards() -> std::io::Result
     assert_eq!(active.selection, [first, second].into());
     assert_eq!(active.layout.pan, [65., 35.]);
     assert_eq!(active.layout.cards[0].point, [100., 100.]);
+    Ok(())
+}
+
+#[test]
+fn duplicate_transfer_waits_for_choice() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ctx = egui::Context::default();
+    let root = tmp.path().join("project");
+    let folder = root.join("Imports/Unsorted");
+    fs::create_dir_all(&folder)?;
+    let source = tmp.path().join("duplicate.txt");
+    let dest = folder.join("duplicate.txt");
+    let mut grid = Grid::open(tmp.path().join("data"), &ctx, Instant::now())?;
+    grid.add_project(root, false, &ctx);
+    for choice in [
+        organization::Decision::Ignore,
+        organization::Decision::Both,
+        organization::Decision::Replace,
+    ] {
+        fs::write(&source, "incoming")?;
+        fs::write(&dest, "original")?;
+        grid.move_import = true;
+        grid.import_drop(vec![source.clone()], [0., 0.], false, &ctx);
+        let start = Instant::now();
+        loop {
+            if let Some((_, _, reply)) = grid.conflicts.lock().unwrap().pop_front() {
+                assert_eq!(fs::read_to_string(&dest)?, "original");
+                reply.send(choice).unwrap();
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while !grid.imports.is_empty() {
+            grid.finish_imports(&ctx);
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match choice {
+            organization::Decision::Ignore => {
+                assert!(source.is_file());
+                assert!(grid.status.starts_with("Skipped"));
+                assert!(grid.active.as_ref().unwrap().layout.cards.is_empty());
+            }
+            organization::Decision::Both => assert_eq!(
+                fs::read_to_string(folder.join("duplicate (2).txt"))?,
+                "incoming"
+            ),
+            organization::Decision::Replace => assert_eq!(fs::read_to_string(&dest)?, "incoming"),
+        }
+    }
     Ok(())
 }

@@ -8,6 +8,35 @@ pub(super) struct GroupBounds {
 }
 
 impl Active {
+    pub(super) fn move_dragged_group(&mut self, ui: &egui::Ui, zoom: f32) {
+        if ui.ctx().current_pass_index() != 0 || !ui.input(|i| i.pointer.primary_down()) {
+            return;
+        }
+        let Some(dragged) = ui.ctx().dragged_id() else {
+            return;
+        };
+        let Some((_, group)) = self
+            .layout
+            .folders
+            .iter()
+            .enumerate()
+            .find(|(index, _)| ui.id().with(("canvas-group", index)) == dragged)
+        else {
+            return;
+        };
+        let delta = ui.input(|i| i.pointer.delta()) / zoom;
+        if delta == Vec2::ZERO {
+            return;
+        }
+        for id in &group.members {
+            if let Some(&index) = self.by_id.get(id) {
+                let card = &mut self.layout.cards[index];
+                card.point = (Vec2::from(card.point) + delta).into();
+            }
+        }
+        self.camera = None;
+        self.mark_edited(ui.ctx());
+    }
     pub(super) fn group_selection(&mut self, ctx: &egui::Context, clicked: Option<u64>) {
         let members = match clicked {
             Some(id) if !self.selection.contains(&id) => [id].into(),
@@ -128,7 +157,6 @@ impl Active {
     ) {
         let mut changed = false;
         let mut remove = None;
-        let mut drag = None;
         for (index, (group, bounds)) in self.layout.folders.iter_mut().zip(bounds).enumerate() {
             if !bounds.header.intersects(painter.clip_rect()) {
                 continue;
@@ -155,29 +183,20 @@ impl Active {
                     format!("{action}: {}", group.name),
                 )
             });
-            if disclosure.clicked() || handle.double_clicked() {
+            if disclosure.clicked() {
                 group.expanded = !group.expanded;
                 if !group.expanded {
                     self.selection.retain(|id| !group.members.contains(id));
                 }
                 changed = true;
             }
-            if handle.dragged_by(egui::PointerButton::Primary) && ui.ctx().current_pass_index() == 0
-            {
-                let delta = ui.input(|i| i.pointer.delta()) / zoom;
-                if delta != Vec2::ZERO {
-                    drag = Some((index, delta));
-                }
+            if handle.double_clicked() {
+                self.rename_group = Some((index, group.name.clone(), true));
             }
             design::context_menu(&handle, |ui| {
-                let original = group.name.clone();
-                let field = design::text_field(ui, theme, &mut group.name, "Group name");
-                if field.changed() {
-                    if group.name.trim().is_empty() {
-                        group.name = original;
-                    } else {
-                        changed = true;
-                    }
+                if ui.button("Rename group").clicked() {
+                    self.rename_group = Some((index, group.name.clone(), true));
+                    ui.close();
                 }
                 if ui.button("Ungroup").clicked() {
                     remove = Some(index);
@@ -246,16 +265,7 @@ impl Active {
             );
             disclosure.on_hover_text(action);
         }
-        if let Some((group, delta)) = drag {
-            for id in &self.layout.folders[group].members {
-                if let Some(&index) = self.by_id.get(id) {
-                    let card = &mut self.layout.cards[index];
-                    card.point = (Vec2::from(card.point) + delta).into();
-                }
-            }
-            self.camera = None;
-            changed = true;
-        }
+
         if let Some(index) = remove {
             self.layout.folders.remove(index);
             changed = true;
@@ -263,6 +273,62 @@ impl Active {
         if changed {
             self.prune_selection();
             self.mark_edited(ui.ctx());
+        }
+    }
+}
+
+impl super::Grid {
+    pub(super) fn rename_group_dialog(&mut self, ctx: &egui::Context) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let Some((index, mut name, focus)) = active.rename_group.take() else {
+            return;
+        };
+        let modal = egui::Modal::new("rename-group".into())
+            .frame(design::dialog_frame(self.theme))
+            .show(ctx, |ui| {
+                ui.set_width(320.);
+                if design::dialog_header(
+                    ui,
+                    self.theme,
+                    "Rename group",
+                    "Close rename dialog",
+                    true,
+                )
+                .clicked()
+                {
+                    ui.close();
+                }
+                ui.add_space(6.);
+                ui.label("Group name");
+                let field = design::text_field(ui, self.theme, &mut name, "Group name");
+                if focus {
+                    field.request_focus();
+                }
+                ui.add_space(10.);
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let save = ui
+                        .add_enabled(!name.trim().is_empty(), design::primary(self.theme, "Save"))
+                        .clicked()
+                        || (!name.trim().is_empty()
+                            && field.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if ui.button("Cancel").clicked() {
+                        ui.close();
+                    }
+                    save
+                })
+                .inner
+            });
+        if modal.inner {
+            if let Some(group) = active.layout.folders.get_mut(index) {
+                group.name = name.trim().into();
+                active.mark_edited(ctx);
+            }
+        } else if !modal.should_close() {
+            active.rename_group = Some((index, name, false));
         }
     }
 }

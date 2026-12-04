@@ -359,7 +359,7 @@ impl Grid {
                 }
                 ui.add(
                     egui::Label::new(egui::RichText::new(active.project.name()).color(theme.muted))
-                        .truncate(),
+                        .wrap(),
                 )
                 .on_hover_text(active.project.root.display().to_string());
                 ui.add_space(8.);
@@ -395,7 +395,7 @@ impl Grid {
                                 .to_string();
                             ui.add(
                                 egui::Label::new(egui::RichText::new(&marker).color(theme.muted))
-                                    .truncate(),
+                                    .wrap(),
                             )
                             .on_hover_text(&marker);
                             ui.label("Group files on the canvas to preserve their locations.");
@@ -430,11 +430,11 @@ impl Grid {
                                                         ))
                                                         .color(theme.muted),
                                                     )
-                                                    .truncate(),
+                                                    .wrap(),
                                                 )
                                                 .on_hover_text(folder.display().to_string());
                                             });
-                                            ui.add(egui::Label::new(name.as_ref()).truncate())
+                                            ui.add(egui::Label::new(name.as_ref()).wrap())
                                                 .on_hover_text(file.display().to_string());
                                         });
                                     }
@@ -445,7 +445,7 @@ impl Grid {
                         ui.label(format!("Could not inspect all project paths: {error}"));
                     }
                     None => {
-                        ui.label("Checking for project files…");
+                        ui.label("Checking for project files");
                     }
                 }
                 ui.add_space(8.);
@@ -623,5 +623,188 @@ mod tests {
                 .is_file()
         );
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Decision {
+    Replace,
+    Ignore,
+    Both,
+}
+
+pub(super) fn replace_file(
+    root: &Path,
+    source: &Path,
+    dest: &Path,
+    moving: bool,
+) -> io::Result<()> {
+    let folder = dest
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing destination folder"))?;
+    storage::ensure_folder(root, folder)?;
+    if fs::symlink_metadata(dest)?.file_attributes() & 0x400 != 0 || !dest.is_file() {
+        return Err(io::Error::other("Destination must be an ordinary file"));
+    }
+    if moving {
+        if fs::symlink_metadata(source)?.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("Move linked items in Explorer"));
+        }
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+        };
+        let wide = |p: &Path| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        if unsafe {
+            MoveFileExW(
+                wide(source).as_ptr(),
+                wide(dest).as_ptr(),
+                MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if source.exists() {
+            return Err(io::Error::other(
+                "The destination was replaced, but the source could not be removed",
+            ));
+        }
+    } else {
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".grid-import-")
+            .tempfile_in(folder)?;
+        io::copy(&mut fs::File::open(source)?, tmp.as_file_mut())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(dest)?;
+    }
+    Ok(())
+}
+
+impl Grid {
+    pub(super) fn conflict_dialog(&mut self, ctx: &egui::Context) {
+        let Some((source, dest)) = self
+            .conflicts
+            .lock()
+            .unwrap()
+            .front()
+            .map(|(source, dest, _)| (source.clone(), dest.clone()))
+        else {
+            return;
+        };
+        let same_path = source == dest;
+        let theme = self.theme;
+        let modal = egui::Modal::new("file-conflict".into())
+            .frame(super::design::dialog_frame(theme))
+            .show(ctx, |ui| {
+                ui.set_width(560.);
+                if super::design::dialog_header(
+                    ui,
+                    theme,
+                    "File already exists",
+                    "Ignore incoming file",
+                    true,
+                )
+                .clicked()
+                {
+                    ui.close();
+                }
+                ui.colored_label(
+                    theme.muted,
+                    if same_path {
+                        "The incoming file is already in this workspace."
+                    } else {
+                        "Compare the files before choosing which to keep."
+                    },
+                );
+                ui.add_space(10.);
+                ui.columns(2, |columns| {
+                    self.conflict_file_card(&mut columns[0], "Existing file", &dest);
+                    self.conflict_file_card(&mut columns[1], "Incoming file", &source);
+                });
+                ui.add_space(10.);
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!same_path, egui::Button::new("Replace existing"))
+                        .on_hover_text("Use the incoming file in place of the existing file")
+                        .clicked()
+                    {
+                        Some(Decision::Replace)
+                    } else if ui
+                        .button("Keep both")
+                        .on_hover_text("Save the incoming file under a unique name")
+                        .clicked()
+                    {
+                        Some(Decision::Both)
+                    } else if ui
+                        .add(super::design::primary(theme, "Ignore"))
+                        .on_hover_text("Keep the existing file")
+                        .clicked()
+                    {
+                        Some(Decision::Ignore)
+                    } else {
+                        None
+                    }
+                })
+                .inner
+            });
+        if let Some(choice) = modal
+            .inner
+            .or_else(|| modal.should_close().then_some(Decision::Ignore))
+            && let Some((_, _, sender)) = self.conflicts.lock().unwrap().pop_front()
+        {
+            let _ = sender.send(choice);
+        }
+    }
+
+    fn conflict_file_card(&mut self, ui: &mut egui::Ui, label: &str, path: &Path) {
+        let theme = self.theme;
+        let texture = self
+            .thumbnails
+            .visible(path.to_path_buf(), super::ThumbnailSize::Preview);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let full_path = path.display().to_string();
+        let display_path = full_path.strip_prefix(r"\\?\").unwrap_or(&full_path);
+        egui::Frame::new()
+            .fill(theme.card)
+            .stroke(egui::Stroke::new(1.0_f32, theme.border))
+            .corner_radius(9)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(label).strong());
+                let (bounds, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 128.),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(bounds, 6, theme.input);
+                if let Some(texture) = texture {
+                    super::preview::paint(ui.painter(), bounds.shrink(5.), &texture, 1., 0.);
+                } else {
+                    super::design::file_symbol(ui.painter(), bounds.center(), 38., theme.muted);
+                }
+                ui.add(egui::Label::new(egui::RichText::new(name).strong()).wrap())
+                    .on_hover_text(display_path);
+                if let Ok(metadata) = fs::metadata(path) {
+                    ui.colored_label(theme.muted, format!("{} bytes", metadata.len()));
+                }
+                let folder = Path::new(display_path)
+                    .parent()
+                    .unwrap_or(Path::new(display_path));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(folder.display().to_string())
+                            .small()
+                            .color(theme.muted),
+                    )
+                    .wrap(),
+                )
+                .on_hover_text(display_path);
+            });
     }
 }

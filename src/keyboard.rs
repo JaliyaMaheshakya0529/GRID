@@ -186,7 +186,11 @@ fn keyboard_reaches_offscreen_files_and_actions() {
 
 impl Grid {
     pub(super) fn keyboard_available(&self, ctx: &Context) -> bool {
-        self.organization.is_none()
+        self.active
+            .as_ref()
+            .is_none_or(|a| a.rename_group.is_none())
+            && self.conflicts.lock().unwrap().is_empty()
+            && self.organization.is_none()
             && self.drop_choice.is_none()
             && !self.search
             && self.preferences.is_none()

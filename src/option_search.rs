@@ -80,7 +80,7 @@ impl Grid {
                 });
                 let pressed_enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let field =
-                    design::text_field(ui, theme, &mut query, "Search options and projects…");
+                    design::text_field(ui, theme, &mut query, "Search options and projects");
                 if std::mem::take(&mut self.focus_option_search) {
                     field.request_focus();
                 }
