@@ -134,7 +134,6 @@ fn zip_preview(path: &Path, extension: &str) -> Option<PackagePreview> {
 }
 
 fn svg(path: &Path, resolution: u32) -> Option<DynamicImage> {
-    use resvg::{tiny_skia, usvg};
     let file = std::fs::File::open(path).ok()?;
     let mut input: Box<dyn Read> = if crate::storage::extension(path) == "svgz" {
         Box::new(flate2::read::GzDecoder::new(file))
@@ -147,6 +146,11 @@ fn svg(path: &Path, resolution: u32) -> Option<DynamicImage> {
     if bytes.len() as u64 > max || bytes.starts_with(&[0x1f, 0x8b]) {
         return None;
     }
+    render_svg(&bytes, resolution)
+}
+
+pub(super) fn render_svg(bytes: &[u8], resolution: u32) -> Option<DynamicImage> {
+    use resvg::{tiny_skia, usvg};
     static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> =
         std::sync::OnceLock::new();
     let mut options = usvg::Options {
@@ -160,9 +164,19 @@ fn svg(path: &Path, resolution: u32) -> Option<DynamicImage> {
                     for name in [
                         "arial.ttf",
                         "arialbd.ttf",
+                        "ariali.ttf",
+                        "arialbi.ttf",
                         "segoeui.ttf",
                         "times.ttf",
+                        "timesbd.ttf",
                         "consola.ttf",
+                        "calibri.ttf",
+                        "calibrib.ttf",
+                        "calibrii.ttf",
+                        "calibriz.ttf",
+                        "iskpota.ttf",
+                        "nirmala.ttf",
+                        "nirmalab.ttf",
                     ] {
                         if let Ok(file) = std::fs::File::open(directory.join(name)) {
                             let mut font = Vec::new();
@@ -202,7 +216,7 @@ fn svg(path: &Path, resolution: u32) -> Option<DynamicImage> {
         }
         resolve_data(mime, data, options)
     });
-    let tree = usvg::Tree::from_data(&bytes, &options).ok()?;
+    let tree = usvg::Tree::from_data(bytes, &options).ok()?;
     let size = tree.size();
     let scale = (resolution as f32 / size.width().max(size.height())).min(16.);
     let width = (size.width() * scale).ceil().max(1.) as u32;
@@ -541,7 +555,12 @@ fn pdf_backed(path: &Path) -> bool {
 pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
     let extension = crate::storage::extension(path);
     let resolution = width.max(height).max(320);
-    let image = if source_text(path, &extension) {
+    let styled = matches!(extension.as_str(), "txt" | "md");
+    let office = super::office_thumbnail::supported(&extension);
+    let image = if styled {
+        super::text_thumbnail::render(path, extension == "md", resolution)
+            .or_else(|| text_page(path, &extension, resolution))
+    } else if source_text(path, &extension) {
         text_page(path, &extension, resolution)
     } else {
         let mut package_excerpt = None;
@@ -583,6 +602,7 @@ pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
                 CoUninitialize();
                 result
             })
+            .or_else(|| super::office_thumbnail::render(path, &extension, resolution))
             .or_else(|| package_excerpt.map(|excerpt| page(&excerpt)))
             .or_else(|| {
                 if matches!(extension.as_str(), "mdb" | "accdb") {
@@ -612,6 +632,12 @@ pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
     }?;
     if image.width() <= width && image.height() <= height {
         Some(image.into_rgba8())
+    } else if styled || office {
+        Some(
+            image
+                .resize(width, height, image::imageops::FilterType::Lanczos3)
+                .into_rgba8(),
+        )
     } else {
         Some(image.thumbnail(width, height).into_rgba8())
     }
@@ -741,6 +767,34 @@ fn previews_code_as_source_text() -> std::io::Result<()> {
         std::fs::write(&path, code)?;
         assert_eq!(render(&path, 320, 200).unwrap(), page(code).into_rgba8());
     }
+    Ok(())
+}
+
+#[test]
+fn text_and_markdown_thumbnails_preserve_their_layout() -> std::io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let text = directory.path().join("notes.txt");
+    std::fs::write(&text, "A\r\n\r\n\tB")?;
+    let image = render(&text, 800, 600).unwrap();
+    let ink_left = |rows: std::ops::Range<u32>| {
+        (0..image.width()).find(|&x| {
+            rows.clone().any(|y| {
+                let pixel = image.get_pixel(x, y);
+                pixel[3] > 225 && pixel[0] < 150
+            })
+        })
+    };
+    assert!(ink_left(0..30).unwrap() + 18 < ink_left(43..75).unwrap());
+    assert_eq!(ink_left(30..40), None);
+
+    let markdown = directory.path().join("notes.md");
+    std::fs::write(
+        &markdown,
+        "# Heading\n\n[Reference](https://example.com)\n\n| A | B |\n| --- | --- |\n| 1 | 2 |",
+    )?;
+    let image = render(&markdown, 640, 420).unwrap();
+    assert!(image.pixels().any(|p| p[2] > 135 && p[0] < 100));
+    assert!(image.pixels().any(|p| p.0 == [223, 231, 240, 255]));
     Ok(())
 }
 

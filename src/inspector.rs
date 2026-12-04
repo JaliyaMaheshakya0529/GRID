@@ -172,15 +172,21 @@ impl Grid {
                         .truncate(),
                 )
                 .on_hover_text(path.display().to_string());
-                design::chrome_button(
+                let collapse = design::chrome_button(
                     ui,
                     theme,
                     design::Icon::Close,
                     "Collapse file details",
                     false,
                     true,
-                )
-                .clicked()
+                );
+                let key = egui::Id::new("focus-details");
+                if ui.is_enabled() && ui.ctx().data(|d| d.get_temp::<u64>(key)) == Some(id) {
+                    ui.ctx().data_mut(|d| d.remove::<u64>(key));
+                    collapse.request_focus();
+                    collapse.scroll_to_me(None);
+                }
+                collapse.clicked()
             })
             .inner;
         if close {
@@ -325,6 +331,9 @@ fn connection_rows(
                     ui.horizontal(|ui| {
                         let (rect, hit) =
                             ui.allocate_exact_size(egui::vec2(46., 36.), egui::Sense::click());
+                        if hit.gained_focus() {
+                            hit.scroll_to_me(None);
+                        }
                         if ui.is_rect_visible(rect) {
                             if card.present && hit.hovered() {
                                 *hovered_file = Some(other);
@@ -375,18 +384,25 @@ fn connection_rows(
                             remove = Some(index);
                         }
                     });
-                    changed |= design::text_field(
+                    let field = design::text_field(
                         ui,
                         theme,
                         &mut wire.label,
                         "Connection name (optional)",
-                    )
-                    .changed();
+                    );
+                    if field.gained_focus() {
+                        field.scroll_to_me(None);
+                    }
+                    changed |= field.changed();
                 });
         });
     }
     if let Some(index) = remove {
-        active.layout.wires.remove(index);
+        let wire = active.layout.wires.remove(index);
+        active
+            .fading_wires
+            .push((wire.from, wire.to, std::time::Instant::now()));
+        ui.ctx().request_repaint();
         changed = true;
     }
     if !found {

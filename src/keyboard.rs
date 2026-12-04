@@ -1,0 +1,236 @@
+use super::{Grid, Theme, egui, vec2};
+use egui::{Context, Key, Modifiers, Response, Vec2};
+
+pub(super) fn enter(r: &Response) -> bool {
+    r.has_focus() && r.ctx.input(|i| i.key_pressed(Key::Enter))
+}
+
+pub(super) fn space(r: &Response) -> bool {
+    r.has_focus() && r.ctx.input(|i| i.key_pressed(Key::Space))
+}
+
+pub(super) fn activated(r: &Response) -> bool {
+    enter(r) || space(r)
+}
+
+pub(super) fn paint_focus(ctx: &Context, theme: Theme) {
+    if let Some(id) = ctx.memory(|m| m.focused())
+        && let Some(hit) = ctx.read_response(id)
+        && hit.has_focus()
+        && hit.interact_rect.is_positive()
+    {
+        ctx.layer_painter(hit.layer_id).rect_stroke(
+            hit.interact_rect.shrink(1.0),
+            5,
+            egui::Stroke::new(2.0_f32, theme.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+#[test]
+fn keyboard_reaches_offscreen_files_and_actions() {
+    use eframe::App;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let ctx = Context::default();
+    let mut grid = Grid::open(dir.path().join("data"), &ctx, std::time::Instant::now()).unwrap();
+    grid.add_project(root.clone(), false, &ctx);
+    for (name, x) in [("a.txt", 0.), ("b.txt", 5000.)] {
+        std::fs::write(root.join(name), name).unwrap();
+        grid.active
+            .as_mut()
+            .unwrap()
+            .add_file(name.into(), Some([x, 0.]));
+    }
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut press = |grid: &mut Grid, key, modifiers| {
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(900., 650.),
+                    )),
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| grid.update(ctx, &mut frame),
+            );
+        }
+    };
+    press(&mut grid, Key::F6, Modifiers::NONE);
+    press(&mut grid, Key::Home, Modifiers::NONE);
+    let first = grid.focused_file.unwrap();
+    press(&mut grid, Key::ArrowRight, Modifiers::CTRL);
+    let second = grid.focused_file.unwrap();
+    assert_ne!(first, second);
+    press(&mut grid, Key::L, Modifiers::CTRL);
+    assert_eq!(grid.active.as_ref().unwrap().layout.wires.len(), 1);
+    press(&mut grid, Key::ArrowDown, Modifiers::SHIFT);
+    assert_eq!(grid.active.as_ref().unwrap().layout.cards[1].point[1], 10.);
+    press(&mut grid, Key::F10, Modifiers::SHIFT);
+    assert!(egui::Popup::is_any_open(&ctx));
+    press(&mut grid, Key::Tab, Modifiers::NONE);
+    let menu_focus = ctx
+        .memory(|m| m.focused())
+        .and_then(|id| ctx.read_response(id))
+        .unwrap();
+    assert_eq!(menu_focus.layer_id.order, egui::Order::Foreground);
+    press(&mut grid, Key::Escape, Modifiers::NONE);
+    assert_eq!(grid.focused_file, Some(second));
+    press(&mut grid, Key::Space, Modifiers::NONE);
+    assert_eq!(grid.quick_preview, Some(second));
+    press(&mut grid, Key::Escape, Modifiers::NONE);
+    assert!(grid.quick_preview.is_none());
+    press(&mut grid, Key::Enter, Modifiers::CTRL);
+    assert_eq!(grid.active.as_ref().unwrap().selection.len(), 2);
+    press(&mut grid, Key::F2, Modifiers::NONE);
+    assert!(ctx.memory(|m| m.focused()).is_some());
+    assert!(grid.focused_file.is_none());
+    press(&mut grid, Key::F10, Modifiers::NONE);
+    press(&mut grid, Key::Enter, Modifiers::NONE);
+    assert!(egui::Popup::is_any_open(&ctx));
+}
+
+impl Grid {
+    pub(super) fn keyboard_available(&self, ctx: &Context) -> bool {
+        !self.search
+            && self.quick_preview.is_none()
+            && self.deletion.is_none()
+            && self.new_project.is_none()
+            && self.option_search.is_none()
+            && self.export_drag.is_none()
+            && self.export_handoff.is_none()
+            && !self.wire_gesture.in_progress()
+            && !egui::Popup::is_any_open(ctx)
+    }
+
+    pub(super) fn keyboard_shortcuts(&mut self, ctx: &Context) {
+        if !self.keyboard_available(ctx) {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::P)) {
+            self.show_option_search();
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
+            if let Some(active) = &self.active {
+                self.list = false;
+                self.center_on = active
+                    .selected
+                    .or_else(|| active.layout.cards.first().map(|c| c.id));
+            }
+        } else if super::edit::focused_editor(ctx).is_none()
+            && let Some(id) = self.focused_file
+            && let Some(active) = &mut self.active
+            && active.by_id.contains_key(&id)
+        {
+            if ctx.input(|i| {
+                i.key_pressed(Key::Delete)
+                    || i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                    || (i.modifiers.ctrl && i.key_pressed(Key::C))
+            }) && !active.selection.contains(&id)
+            {
+                active.select(id, false);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+                active.select(id, false);
+                active.inspector.open();
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("focus-details"), id));
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::L))
+                && let Some(from) = active.selected.filter(|&from| from != id)
+            {
+                active.connect(from, id, ctx);
+            }
+        }
+    }
+
+    pub(super) fn canvas_keys(&mut self, ui: &egui::Ui) {
+        let ctx = ui.ctx();
+        if !self.keyboard_available(ctx) {
+            return;
+        }
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let keys = [
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+        ];
+        let Some(key) = ctx.input(|i| keys.into_iter().find(|&k| i.key_pressed(k))) else {
+            return;
+        };
+        let focused = ctx.memory(|m| m.focused());
+        let cards = &active.layout.cards;
+        let current = cards
+            .iter()
+            .position(|c| focused == Some(ui.id().with(("card", c.id))));
+        if current.is_none() && focused.is_some() && focused != Some(ui.id().with("canvas_drag")) {
+            return;
+        }
+        let modifiers = ctx.input(|i| i.modifiers);
+        ctx.input_mut(|i| i.consume_key(modifiers, key));
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        let direction = match key {
+            Key::ArrowLeft => vec2(-1., 0.),
+            Key::ArrowRight => vec2(1., 0.),
+            Key::ArrowUp => vec2(0., -1.),
+            Key::ArrowDown => vec2(0., 1.),
+            _ => Vec2::ZERO,
+        };
+        if modifiers.alt && direction != Vec2::ZERO {
+            active.camera = None;
+            active.layout.pan = (Vec2::from(active.layout.pan) - direction * 64.).into();
+            active.mark_dirty(ctx);
+            return;
+        }
+        if cards.is_empty() {
+            return;
+        }
+        let index = current.unwrap_or(0);
+        let id = cards[index].id;
+        if modifiers.shift && current.is_some() && direction != Vec2::ZERO {
+            active.translate_cards(id, direction * if modifiers.ctrl { 1. } else { 10. });
+            active.mark_edited(ctx);
+            self.center_on = Some(id);
+            return;
+        }
+        let next = match key {
+            Key::Home => 0,
+            Key::End => cards.len() - 1,
+            _ if current.is_none() => 0,
+            Key::PageUp => index.saturating_sub(1),
+            Key::PageDown => (index + 1).min(cards.len() - 1),
+            _ => cards
+                .iter()
+                .enumerate()
+                .filter_map(|(j, card)| {
+                    let delta = Vec2::from(card.point) - Vec2::from(cards[index].point);
+                    let forward = delta.dot(direction);
+                    (forward > 0.).then(|| (j, delta.length_sq() / forward))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(index, |(j, _)| j),
+        };
+        let id = cards[next].id;
+        if !modifiers.ctrl {
+            active.select(id, false);
+        }
+        self.center_on = Some(id);
+    }
+}

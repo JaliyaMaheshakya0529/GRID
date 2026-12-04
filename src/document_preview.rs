@@ -55,17 +55,7 @@ pub(super) fn package_excerpt<R: Read + Seek>(
         }
         "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" => worksheet(archive),
         "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => {
-            let presentation = part(archive, "ppt/presentation.xml");
-            let first = presentation
-                .as_deref()
-                .and_then(parse)
-                .and_then(|document| {
-                    let node = document
-                        .descendants()
-                        .find(|node| node.has_tag_name("sldId"))?;
-                    related_part(archive, "ppt", "presentation.xml", relation(node)?)
-                })
-                .unwrap_or_else(|| "ppt/slides/slide1.xml".into());
+            let first = first_slide(archive);
             let xml = part(archive, &first)?;
             let document = parse(&xml)?;
             summary(
@@ -137,7 +127,20 @@ pub(super) fn package_excerpt<R: Read + Seek>(
     }
 }
 
-fn worksheet<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String> {
+pub(super) fn first_slide<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> String {
+    part(archive, "ppt/presentation.xml")
+        .as_deref()
+        .and_then(parse)
+        .and_then(|document| {
+            let node = document
+                .descendants()
+                .find(|node| node.has_tag_name("sldId"))?;
+            related_part(archive, "ppt", "presentation.xml", relation(node)?)
+        })
+        .unwrap_or_else(|| "ppt/slides/slide1.xml".into())
+}
+
+pub(super) fn first_sheet<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> (String, String) {
     let workbook = part(archive, "xl/workbook.xml").as_deref().and_then(|xml| {
         let document = parse(xml)?;
         let sheet = document.descendants().find(|node| {
@@ -150,10 +153,15 @@ fn worksheet<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String>
         ))
     });
     let (name, part_name) = workbook.unwrap_or_else(|| ("First sheet".into(), None));
-    let xml = part(
-        archive,
-        part_name.as_deref().unwrap_or("xl/worksheets/sheet1.xml"),
-    )?;
+    (
+        name,
+        part_name.unwrap_or_else(|| "xl/worksheets/sheet1.xml".into()),
+    )
+}
+
+fn worksheet<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String> {
+    let (name, part_name) = first_sheet(archive);
+    let xml = part(archive, &part_name)?;
     let document = parse(&xml)?;
     let strings = part(archive, "xl/sharedStrings.xml");
     let strings_doc = strings.as_deref().and_then(parse);
@@ -173,29 +181,11 @@ fn worksheet<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String>
                 .filter(|node| node.has_tag_name("c"))
                 .take(4)
                 .map(|cell| {
-                    let value = cell
-                        .children()
-                        .find(|node| node.has_tag_name("v"))
-                        .and_then(|node| node.text())
-                        .unwrap_or("");
-                    let text = match cell.attribute("t") {
-                        Some("s") => value
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|index| shared.get(index))
-                            .map(|&node| text_runs(node, "t"))
-                            .unwrap_or_default(),
-                        Some("inlineStr") => text_runs(cell, "t"),
-                        Some("b") => {
-                            if value == "1" {
-                                "TRUE".into()
-                            } else {
-                                "FALSE".into()
-                            }
-                        }
-                        _ => value.to_owned(),
-                    };
-                    text.trim().chars().take(7).collect::<String>()
+                    cell_value(cell, &shared)
+                        .trim()
+                        .chars()
+                        .take(7)
+                        .collect::<String>()
                 })
                 .collect::<Vec<_>>()
                 .join(" | ")
@@ -206,24 +196,68 @@ fn worksheet<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String>
     )
 }
 
+pub(super) fn cell_value(cell: Node<'_, '_>, shared: &[Node<'_, '_>]) -> String {
+    let value = cell
+        .children()
+        .find(|node| node.has_tag_name("v"))
+        .and_then(|node| node.text())
+        .unwrap_or("");
+    match cell.attribute("t") {
+        Some("s") => value
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| shared.get(index))
+            .map(|&node| text_runs(node, "t"))
+            .unwrap_or_default(),
+        Some("inlineStr") => text_runs(cell, "t"),
+        Some("b") if value == "1" => "TRUE".into(),
+        Some("b") => "FALSE".into(),
+        _ => value.to_owned(),
+    }
+}
+
 fn relation<'a>(node: Node<'a, '_>) -> Option<&'a str> {
     node.attributes()
         .find(|attribute| attribute.name() == "id" && attribute.namespace().is_some())
         .map(|attribute| attribute.value())
 }
 
-fn related_part<R: Read + Seek>(
+pub(super) fn related_part<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     directory: &str,
     part_name: &str,
     id: &str,
 ) -> Option<String> {
+    relationship_part(archive, directory, part_name, |node| {
+        node.attribute("Id") == Some(id)
+    })
+}
+
+pub(super) fn related_part_of_type<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    source: &str,
+    kind: &str,
+) -> Option<String> {
+    let (directory, name) = source.rsplit_once('/')?;
+    relationship_part(archive, directory, name, |node| {
+        node.attribute("Type")
+            .and_then(|kind| kind.rsplit('/').next())
+            == Some(kind)
+    })
+}
+
+fn relationship_part<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    directory: &str,
+    part_name: &str,
+    matching: impl Fn(Node<'_, '_>) -> bool,
+) -> Option<String> {
     let xml = part(archive, &format!("{directory}/_rels/{part_name}.rels"))?;
     let document = parse(&xml)?;
     let relationship = document.root_element().children().find(|node| {
         node.has_tag_name("Relationship")
-            && node.attribute("Id") == Some(id)
             && node.attribute("TargetMode") != Some("External")
+            && matching(*node)
     })?;
     let target = relationship.attribute("Target")?;
     let mut components = if target.starts_with('/') {
@@ -257,7 +291,7 @@ fn text_runs(node: Node<'_, '_>, tag: &str) -> String {
         .collect()
 }
 
-fn part<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, name: &str) -> Option<String> {
+pub(super) fn part<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, name: &str) -> Option<String> {
     read_xml(archive.by_name(name).ok()?)
 }
 
@@ -288,7 +322,7 @@ fn read_xml(reader: impl Read) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn parse(xml: &str) -> Option<Document<'_>> {
+pub(super) fn parse(xml: &str) -> Option<Document<'_>> {
     Document::parse_with_options(
         xml,
         roxmltree::ParsingOptions {

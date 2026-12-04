@@ -170,6 +170,26 @@ pub fn paint_chrome_button(
     selected: bool,
     enabled: bool,
 ) {
+    paint_chrome_button_with_radius(
+        ui,
+        theme,
+        icon,
+        response,
+        selected,
+        enabled,
+        (theme.button_radius.round() as u8).into(),
+    );
+}
+
+pub fn paint_chrome_button_with_radius(
+    ui: &egui::Ui,
+    theme: Theme,
+    icon: Icon,
+    response: &egui::Response,
+    selected: bool,
+    enabled: bool,
+    corner_radius: egui::CornerRadius,
+) {
     let rect = response.rect;
     let active = ease(ui.ctx(), response.id.with("selected"), selected);
     let hover = ease(
@@ -181,8 +201,7 @@ pub fn paint_chrome_button(
         .hover
         .gamma_multiply(hover)
         .lerp_to_gamma(theme.project_selection, active);
-    ui.painter()
-        .rect_filled(rect, theme.button_radius.round() as u8, fill);
+    ui.painter().rect_filled(rect, corner_radius, fill);
     let color = match (selected || response.hovered(), enabled) {
         (_, false) => theme.muted.gamma_multiply(0.48),
         (true, true) => theme.text,
@@ -397,7 +416,27 @@ pub fn text_field(
 }
 
 pub fn context_menu<T>(response: &egui::Response, contents: impl FnOnce(&mut egui::Ui) -> T) {
-    action_popup(egui::Popup::context_menu(response), contents);
+    let ctx = &response.ctx;
+    let mut popup = egui::Popup::context_menu(response);
+    let id = popup.get_id();
+    let keyboard = egui::Id::new("keyboard-item-menu");
+    if response.has_focus()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))
+    {
+        egui::Popup::open_id(ctx, id);
+        ctx.data_mut(|d| d.insert_temp(keyboard, id));
+        response.surrender_focus();
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::Next));
+    }
+    let anchored = ctx.data(|d| d.get_temp::<egui::Id>(keyboard)) == Some(id);
+    if anchored {
+        popup = popup.at_position(response.rect.left_bottom());
+    }
+    action_popup(popup, contents);
+    if anchored && !egui::Popup::is_id_open(ctx, id) {
+        ctx.data_mut(|d| d.remove::<egui::Id>(keyboard));
+        response.request_focus();
+    }
 }
 
 pub fn button_menu<T>(response: &egui::Response, contents: impl FnOnce(&mut egui::Ui) -> T) {

@@ -76,6 +76,9 @@ impl Grid {
                                     continue;
                                 }
                                 let response = ui.button(label);
+                                if response.gained_focus() {
+                                    response.scroll_to_me(None);
+                                }
                                 if response.clicked() || (enter && !has_results) {
                                     chosen = Some(SearchResult::Option(action));
                                 }
@@ -92,6 +95,9 @@ impl Grid {
                                 let response = ui
                                     .button(format!("Project · {name}"))
                                     .on_hover_text(project.root.display().to_string());
+                                if response.gained_focus() {
+                                    response.scroll_to_me(None);
+                                }
                                 if response.clicked() || (enter && !has_results) {
                                     chosen = Some(SearchResult::Project(project.clone()));
                                 }

@@ -8,15 +8,19 @@ mod design;
 mod document_preview;
 mod edit;
 mod inspector;
+mod keyboard;
 mod motion;
+mod office_thumbnail;
 mod option_search;
 mod photoshop_preview;
 mod preview;
+mod preview_page;
 mod quick_preview;
 use deletion::{DeleteTarget, Deletion};
 mod storage;
 mod watching;
 
+mod text_thumbnail;
 mod theme;
 mod thumbnails;
 use theme::Theme;
@@ -150,6 +154,7 @@ struct Active {
     activity: bool,
     changed_previews: HashSet<PathBuf>,
     reset_previews: bool,
+    fading_wires: Vec<(u64, u64, Instant)>,
     arrivals: HashMap<u64, Instant>,
     camera: Option<CameraTransition>,
     scroll_pans: bool,
@@ -192,6 +197,7 @@ impl Active {
             activity: false,
             changed_previews: HashSet::new(),
             reset_previews: false,
+            fading_wires: Vec::new(),
             arrivals: HashMap::new(),
             camera: None,
             scroll_pans: false,
@@ -453,6 +459,7 @@ fn export_step(
 struct Grid {
     data: PathBuf,
     theme: Theme,
+    logo: egui::TextureHandle,
     theme_path: PathBuf,
     theme_error: Option<String>,
     settings: Settings,
@@ -489,6 +496,7 @@ struct Grid {
     thumbnails: Thumbnails,
     app_accents: app_accent::AppAccents,
     hovered_file: Option<u64>,
+    focused_file: Option<u64>,
     quick_preview: Option<u64>,
     surfaces: motion::Surfaces,
     startup: Option<Instant>,
@@ -526,14 +534,19 @@ impl Grid {
         };
         ctx.set_theme(egui::Theme::Dark);
         design::apply(theme, ctx);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(
-            design::app_icon(theme).into(),
-        )));
+        let icon = design::app_icon(theme);
+        let logo = ctx.load_texture(
+            "Grid logo",
+            egui::ColorImage::from(&icon),
+            egui::TextureOptions::LINEAR,
+        );
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon.into())));
 
         let thumbnails = Thumbnails::new(&data, ctx);
         let mut grid = Self {
             data,
             theme,
+            logo,
             theme_path,
             theme_error,
             settings,
@@ -570,6 +583,7 @@ impl Grid {
             thumbnails,
             app_accents: Default::default(),
             hovered_file: None,
+            focused_file: None,
             quick_preview: None,
             surfaces: Default::default(),
             startup: Some(startup),
@@ -603,9 +617,10 @@ impl Grid {
         let theme = Theme::load(&self.theme_path)?;
         self.theme = theme;
         design::apply(theme, ctx);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(
-            design::app_icon(theme).into(),
-        )));
+        let icon = design::app_icon(theme);
+        self.logo
+            .set(egui::ColorImage::from(&icon), egui::TextureOptions::LINEAR);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon.into())));
         Ok(())
     }
 
@@ -973,6 +988,9 @@ impl Grid {
                         Rect::from_min_max(row.min, pos2(dots_rect.left(), row.bottom()));
                     let hit = ui.interact(label_rect, row_id, Sense::click());
                     let dots = ui.interact(dots_rect, row_id.with("actions"), Sense::click());
+                    if hit.gained_focus() || dots.gained_focus() {
+                        ui.scroll_to_rect(label_rect, Some(egui::Align::Center));
+                    }
                     let name = path.display().to_string();
                     hit.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name)
@@ -1011,7 +1029,7 @@ impl Grid {
                     design::paint_chrome_button(ui, theme, design::Icon::More, &dots, false, true);
                     let dots = dots.on_hover_text("Folder actions");
                     let hit = hit.on_hover_text(&name);
-                    if hit.double_clicked() {
+                    if hit.double_clicked() || keyboard::activated(&hit) {
                         if let Err(error) = open_file(&absolute) {
                             self.status = error;
                         }
@@ -1072,8 +1090,22 @@ impl Grid {
             .show_rows(ui, 43.0, items.len(), |ui, rows| {
                 for index in rows {
                     let card = items[index];
-                    let (row, hit) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 43.0), Sense::click());
+                    let (_, row) = ui.allocate_space(vec2(ui.available_width(), 43.0));
+                    let hit = ui.interact(row, ui.id().with(card.id), Sense::click());
+                    hit.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            active.selection.contains(&card.id),
+                            card.name(),
+                        )
+                    });
+                    if hit.gained_focus() {
+                        hit.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if hit.has_focus() && !focus {
+                        self.focused_file = Some(card.id);
+                    }
                     let painter = ui.painter();
                     let path = active.project.root.join(&card.path);
                     let tint = if card.present {
@@ -1155,13 +1187,15 @@ impl Grid {
                     painter.galley(row.left_top() + vec2(42.0, 4.0), name, theme.text);
                     painter.galley(row.left_top() + vec2(42.0, 24.0), parent, theme.muted);
                     if !focus
-                        && hit.double_clicked()
+                        && (hit.double_clicked() || keyboard::enter(&hit))
                         && card.present
                         && !ui.input(|input| input.modifiers.ctrl)
                     {
                         open = Some(active.project.root.join(&card.path));
                     }
-                    if hit.on_hover_text(card.path.display().to_string()).clicked() {
+                    if (focus || !keyboard::space(&hit))
+                        && hit.on_hover_text(card.path.display().to_string()).clicked()
+                    {
                         selected = Some(card.id);
                     }
                 }
@@ -1180,6 +1214,8 @@ impl Grid {
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame: &eframe::Frame) {
+        self.canvas_keys(ui);
+        let canvas_shortcuts = self.keyboard_available(ctx) && edit::focused_editor(ctx).is_none();
         let theme = self.theme;
         let rect = ui.max_rect();
         let background = ui
@@ -1214,6 +1250,18 @@ impl Grid {
             Rect::from_min_size(rect.right_bottom() - vec2(204.0, 54.0), vec2(188.0, 38.0));
         let mut scale = 1.0;
         let mut fit = false;
+        if canvas_shortcuts {
+            ctx.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
+                {
+                    scale = 1.25;
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Minus) {
+                    scale = 0.8;
+                }
+                fit = i.consume_key(egui::Modifiers::NONE, egui::Key::Num0);
+            });
+        }
         egui::Area::new(egui::Id::new("zoom_controls"))
             .order(egui::Order::Foreground)
             .fixed_pos(zoom_controls.min)
@@ -1276,7 +1324,7 @@ impl Grid {
             target_zoom = new_zoom;
         }
         if focus.is_some() || fit || scale != 1.0 {
-            if animation && (target_pan != pan || target_zoom != zoom) {
+            if focus.is_none() && animation && (target_pan != pan || target_zoom != zoom) {
                 active.camera = Some(CameraTransition {
                     started: Instant::now(),
                     from_pan: pan,
@@ -1403,6 +1451,10 @@ impl Grid {
                             grab_offset: press - bounds.min,
                             moved: false,
                         });
+                        self.thumbnails.visible(
+                            active.project.root.join(&card.path),
+                            ThumbnailSize::Detailed,
+                        );
                     }
                 }
             }
@@ -1619,6 +1671,10 @@ impl Grid {
         }
 
         if !severed.is_empty() {
+            let now = Instant::now();
+            active
+                .fading_wires
+                .extend(severed.iter().map(|&(a, b)| (a, b, now)));
             active
                 .layout
                 .wires
@@ -1626,6 +1682,35 @@ impl Grid {
             active.mark_edited(ctx);
         }
         let mut click = None;
+        active.fading_wires.retain(|&(from, to, start)| {
+            let t = start.elapsed().as_secs_f32() / 0.22;
+            if !animation || t >= 1. {
+                return false;
+            }
+            let Some((&a, &b)) = active.by_id.get(&from).zip(active.by_id.get(&to)) else {
+                return false;
+            };
+            let [a, b, c, d] = connections::curve(
+                card_rect(&active.layout.cards[a]),
+                card_rect(&active.layout.cards[b]),
+            );
+            let reach = 0.5 * (1. - t) * (1. - t);
+            for [p, q, r, s] in [[a, b, c, d], [d, c, b, a]] {
+                let x = p.lerp(q, reach);
+                let y = q.lerp(r, reach);
+                let z = r.lerp(s, reach);
+                let mid = x.lerp(y, reach);
+                let tip = mid.lerp(y.lerp(z, reach), reach);
+                painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    [p, x, mid, tip],
+                    false,
+                    Color32::TRANSPARENT,
+                    Stroke::new(1.6_f32, theme.accent.gamma_multiply(1. - t)),
+                ));
+            }
+            ctx.request_repaint();
+            true
+        });
         let mut drag_selection = None;
         let mut delete_card = None;
         let mut open = None;
@@ -1690,12 +1775,26 @@ impl Grid {
                 Sense::click_and_drag(),
             );
             let path = active.project.root.join(&card.path);
+            if focus.is_some_and(|index| active.by_id.get(&card.id) == Some(&index)) {
+                response.request_focus();
+            }
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    true,
+                    selected,
+                    card.name(),
+                )
+            });
+            if response.has_focus() {
+                self.focused_file = Some(card.id);
+            }
             let export =
                 (card.present && can_draw_detail && export_handle.is_positive()).then(|| {
                     ui.interact(
                         export_handle,
                         ui.id().with(("file", card.id)),
-                        Sense::click_and_drag(),
+                        Sense::CLICK | Sense::DRAG,
                     )
                     .on_hover_cursor(egui::CursorIcon::Grab)
                     .on_hover_text_at_pointer("Drag this footer into another app")
@@ -1717,10 +1816,14 @@ impl Grid {
             if response.dragged_by(egui::PointerButton::Primary) {
                 active.inspector.navigate(ctx.input(|i| i.time));
             }
-            if interaction.clicked() {
+            if interaction.clicked() && !keyboard::space(&response) {
                 click = Some(card.id);
             }
-            if !gesture_active && !cutting && !shift && self.export_drag.is_none() {
+            if !gesture_active
+                && !cutting
+                && (!shift || response.has_focus() || egui::Popup::is_any_open(ctx))
+                && self.export_drag.is_none()
+            {
                 design::context_menu(&interaction, |ui| {
                     if card.present
                         && design::menu_action(ui, theme, design::Icon::Open, "Open file")
@@ -1741,7 +1844,10 @@ impl Grid {
                     }
                 });
             }
-            if interaction.double_clicked() && card.present && !ctx.input(|i| i.modifiers.ctrl) {
+            if (interaction.double_clicked() || keyboard::enter(&response))
+                && card.present
+                && !ctx.input(|i| i.modifiers.ctrl)
+            {
                 open = Some(path.clone());
             }
             let moving_card = exporting || response.dragged_by(egui::PointerButton::Primary);
@@ -2134,6 +2240,8 @@ impl eframe::App for Grid {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.update_project_files(ctx);
+        self.thumbnails.begin_frame(ctx);
         if self
             .export_handoff
             .as_ref()
@@ -2142,7 +2250,8 @@ impl eframe::App for Grid {
             if let Some((path, _)) = self.export_handoff.take() {
                 ctx.stop_dragging();
                 if primary_button_down() {
-                    if let Err(error) = file_drag(frame, path) {
+                    let drag_image = self.thumbnails.drag_image(&path);
+                    if let Err(error) = file_drag(frame, path, drag_image) {
                         self.status = error;
                     }
                 }
@@ -2153,10 +2262,10 @@ impl eframe::App for Grid {
             }
         }
         let theme = self.theme;
-        self.update_project_files(ctx);
-        self.thumbnails.begin_frame(ctx);
         self.hovered_file = None;
+        self.keyboard_shortcuts(ctx);
         self.canvas_edit_shortcuts(ctx);
+        self.focused_file = None;
         if self
             .active
             .as_ref()
@@ -2234,6 +2343,7 @@ impl eframe::App for Grid {
         self.option_search_dialog(ctx);
         self.delete_dialog(ctx);
         self.show_quick_preview(ctx);
+        keyboard::paint_focus(ctx, theme);
         self.thumbnails.submit();
         self.surfaces.finish(ctx);
         chrome::window_frame(ctx, self.theme, frame, caption);
@@ -2316,14 +2426,18 @@ fn open_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn file_drag(frame: &eframe::Frame, path: PathBuf) -> Result<(), String> {
+fn file_drag(
+    frame: &eframe::Frame,
+    path: PathBuf,
+    thumbnail: Option<Vec<u8>>,
+) -> Result<(), String> {
     if !path.is_file() {
         return Err("The file is no longer available.".into());
     }
     drag::start_drag(
         frame,
         drag::DragItem::Files(vec![path]),
-        drag::Image::Raw(include_bytes!("drag-icon.png").to_vec()),
+        drag::Image::Raw(thumbnail.unwrap_or_else(|| include_bytes!("drag-icon.png").to_vec())),
         |_, _| {},
         drag::Options {
             mode: drag::DragMode::Copy,

@@ -19,6 +19,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 flate2 = "1"
 base64 = "0.22"
 roxmltree = "0.21"
+pulldown-cmark = { version = "0.13", default-features = false }
 resvg = { version = "0.47", default-features = false, features = ["text", "raster-images"] }
 
 tempfile = "3"

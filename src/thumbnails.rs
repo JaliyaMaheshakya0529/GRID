@@ -24,6 +24,7 @@ const DISK_BYTES: u64 = 512 << 20;
 const DISK_ENTRIES: usize = 32_768;
 const MAX_ENTRY_BYTES: u64 = 5 << 20;
 const MAX_HEADER_BYTES: u64 = 1 << 20;
+const DRAG_IMAGE_SIZE: (u32, u32) = (144, 108);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Size {
@@ -58,6 +59,7 @@ struct Key {
 
 struct Texture {
     handle: Option<egui::TextureHandle>,
+    drag_preview: Option<RgbaImage>,
     bytes: usize,
     used: u64,
 }
@@ -133,7 +135,23 @@ impl Thumbnails {
                 continue;
             }
             self.pending.remove(&job.key);
-            let bytes = image.as_ref().map_or(0, |image| image.as_raw().len());
+            let drag_preview = image.as_ref().map(|image| {
+                let scale = (DRAG_IMAGE_SIZE.0 as f32 / image.width() as f32)
+                    .min(DRAG_IMAGE_SIZE.1 as f32 / image.height() as f32);
+                if scale >= 1.0 {
+                    image.clone()
+                } else {
+                    image::imageops::thumbnail(
+                        image,
+                        (image.width() as f32 * scale).round().max(1.0) as u32,
+                        (image.height() as f32 * scale).round().max(1.0) as u32,
+                    )
+                }
+            });
+            let bytes = image.as_ref().map_or(0, |image| image.as_raw().len())
+                + drag_preview
+                    .as_ref()
+                    .map_or(0, |image| image.as_raw().len());
             self.make_room(bytes);
             let handle = image.map(|image| {
                 let size = [image.width() as usize, image.height() as usize];
@@ -148,6 +166,7 @@ impl Thumbnails {
                 job.key,
                 Texture {
                     handle,
+                    drag_preview,
                     bytes,
                     used: self.frame,
                 },
@@ -180,6 +199,30 @@ impl Thumbnails {
             path: path.to_owned(),
             size,
         })
+    }
+
+    pub(super) fn drag_image(&self, path: &Path) -> Option<Vec<u8>> {
+        let thumbnail = [Size::Detailed, Size::Preview, Size::Compact]
+            .into_iter()
+            .find_map(|size| {
+                self.textures
+                    .get(&Key {
+                        path: path.to_owned(),
+                        size,
+                    })?
+                    .drag_preview
+                    .as_ref()
+            })?;
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(
+                thumbnail.as_raw(),
+                thumbnail.width(),
+                thumbnail.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .ok()?;
+        Some(png)
     }
 
     pub(super) fn visible(&mut self, path: PathBuf, size: Size) -> Option<egui::TextureHandle> {
@@ -417,6 +460,16 @@ fn load_job(job: &Job, disk: &Mutex<DiskCache>, pool: &Pool) -> Option<RgbaImage
 struct Header {
     path: Vec<u16>,
     stamp: FileStamp,
+    #[serde(default)]
+    document_preview: u8,
+}
+
+fn document_preview_version(path: &Path) -> u8 {
+    let extension = super::storage::extension(path);
+    u8::from(
+        matches!(extension.as_str(), "txt" | "md")
+            || super::office_thumbnail::supported(&extension),
+    )
 }
 
 struct DiskCache {
@@ -473,7 +526,10 @@ impl DiskCache {
         let mut header = vec![0; length as usize];
         file.read_exact(&mut header).ok()?;
         let header: Header = serde_json::from_slice(&header).ok()?;
-        if header.stamp != stamp || !key.path.as_os_str().encode_wide().eq(header.path) {
+        if header.stamp != stamp
+            || header.document_preview != document_preview_version(&key.path)
+            || !key.path.as_os_str().encode_wide().eq(header.path)
+        {
             return None;
         }
         let (width, height) = key.size.dimensions();
@@ -497,6 +553,7 @@ impl DiskCache {
             let header = serde_json::to_vec(&Header {
                 path: key.path.as_os_str().encode_wide().collect(),
                 stamp,
+                document_preview: document_preview_version(&key.path),
             })
             .map_err(std::io::Error::other)?;
             fs::create_dir_all(&directory)?;
@@ -625,6 +682,73 @@ fn remove_cache_tree(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_drag_image_uses_the_cached_item_thumbnail() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("drag-source.png");
+        let pixels = RgbaImage::from_pixel(288, 144, image::Rgba([27, 116, 204, 255]));
+        pixels.save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut thumbnails = Thumbnails::new(directory.path(), &ctx);
+        thumbnails.visible(path.clone(), Size::Detailed);
+        thumbnails.submit();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let png = loop {
+            thumbnails.begin_frame(&ctx);
+            if let Some(png) = thumbnails.drag_image(&path) {
+                break png;
+            }
+            assert!(Instant::now() < deadline, "the drag image never loaded");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let drag = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(drag.dimensions(), (144, 72));
+        assert_eq!(drag.get_pixel(64, 32), pixels.get_pixel(64, 32));
+        thumbnails.invalidate(&path);
+        assert!(thumbnails.drag_image(&path).is_none());
+    }
+
+    #[test]
+    fn thumbnail_cache_refreshes_older_document_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = Key {
+            path: directory.path().join("example.txt"),
+            size: Size::Compact,
+        };
+        fs::write(&key.path, "Current text").unwrap();
+        let fingerprint = stamp(&key.path).unwrap();
+        let mut disk = DiskCache::new(directory.path().join("cache"), DISK_BYTES);
+        let cached = RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 255, 255]));
+        disk.write(&key, fingerprint, &cached);
+        let path = disk.directory(&key.path).join(key.size.filename());
+        let bytes = fs::read(&path).unwrap();
+        let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let older = serde_json::to_vec(&serde_json::json!({
+            "stamp": fingerprint,
+            "path": key.path.as_os_str().encode_wide().collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let mut old_entry = fs::File::create(&path).unwrap();
+        old_entry
+            .write_all(&(older.len() as u32).to_le_bytes())
+            .unwrap();
+        old_entry.write_all(&older).unwrap();
+        old_entry.write_all(&bytes[4 + length..]).unwrap();
+        drop(old_entry);
+
+        let disk = Mutex::new(disk);
+        let job = Job {
+            key,
+            canceled: Arc::new(AtomicBool::new(false)),
+        };
+        let fresh = load_job(&job, &disk, &Pool::default()).unwrap();
+        assert_ne!(fresh, cached);
+        assert_eq!(
+            disk.lock().unwrap().read(&job.key, fingerprint),
+            Some(fresh)
+        );
+    }
 
     #[test]
     fn reuses_disk_pixels_and_reloads_after_invalidation_and_corruption() {

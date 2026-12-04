@@ -307,19 +307,15 @@ impl Grid {
                         .layout(Layout::left_to_right(Align::Center)),
                 );
                 navigation.spacing_mut().item_spacing = vec2(4.0, 0.0);
-                if design::chrome_button(
-                    &mut navigation,
-                    theme,
-                    design::Icon::Sidebar,
-                    "Toggle sidebar",
-                    self.sidebar,
-                    true,
-                )
-                .clicked()
-                {
-                    self.sidebar = !self.sidebar;
-                }
-                navigation.add_space(5.0);
+                let logo_slot = Rect::from_min_size(row.min, vec2(theme.rail_width, row.height()));
+                let logo = Rect::from_center_size(logo_slot.center(), vec2(22.0, 22.0));
+                ui.painter().image(
+                    self.logo.id(),
+                    logo,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                navigation.add_space(logo_slot.right() - nav.left());
                 if design::chrome_button(
                     &mut navigation,
                     theme,
@@ -350,7 +346,15 @@ impl Grid {
                     .config(egui::containers::menu::MenuConfig::new().style(design::menu_style))
                     .ui(&mut navigation, |ui| {
                         ui.set_min_height(34.0);
-                        ui.menu_button("File", |ui| self.file_menu(ui));
+                        let file = ui.menu_button("File", |ui| self.file_menu(ui));
+                        if self.keyboard_available(ctx)
+                            && ctx.input_mut(|i| {
+                                !i.modifiers.shift
+                                    && i.consume_key(egui::Modifiers::NONE, egui::Key::F10)
+                            })
+                        {
+                            file.response.request_focus();
+                        }
                         let edit = ui.menu_button("Edit", |ui| {
                             if !self.edit_menu_open {
                                 self.edit_text_target = editor;
@@ -366,6 +370,19 @@ impl Grid {
                             }
                             ui.separator();
                             ui.label("Find files   Ctrl+K");
+                            ui.label("Controls   Tab / Shift+Tab, Enter or Space, Esc");
+                            ui.label("Menus   F10     Search options   Ctrl+Shift+P");
+                            ui.label("Canvas   F6     Details   F2     Item actions   Shift+F10");
+                            ui.label("Select   Arrows, Page Up / Down, Home / End");
+                            ui.label(
+                                "Focus only   Ctrl+navigation     Toggle selection   Ctrl+Enter",
+                            );
+                            ui.label("Open   Enter     Preview   Space     Copy files   Ctrl+C");
+                            ui.label("Move   Shift+arrows     Fine move   Ctrl+Shift+arrows");
+                            ui.label("Pan   Alt+arrows     Zoom   + / −     Fit   0");
+                            ui.label("Resize sidebar   Ctrl+Alt+Left / Right");
+                            ui.label("Connect   Select one, Ctrl+arrow to another, Ctrl+L");
+                            ui.label("Rename or remove connections   F2, then Tab");
                             ui.label("Pan   Drag the background or scroll with two fingers");
                             ui.label("Zoom   Mouse wheel or pinch");
                             ui.label("Connect files   Shift + right-drag");
@@ -381,29 +398,35 @@ impl Grid {
                             let drag = ui.interact(
                                 caption,
                                 ui.id().with("window-caption"),
-                                Sense::click_and_drag(),
+                                Sense::CLICK | Sense::DRAG,
                             );
                             if drag.double_clicked() {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                             } else if drag.drag_started_by(egui::PointerButton::Primary) {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                             }
-                            if let Some(active) = &self.active {
+                            let center = row.center();
+                            let half_width =
+                                (center.x - caption.left()).min(caption.right() - center.x) - 8.0;
+                            if half_width > 0.0
+                                && let Some(active) = &self.active
+                            {
+                                let title = Rect::from_center_size(
+                                    center,
+                                    vec2((2.0 * half_width).min(220.0), caption.height()),
+                                );
                                 let galley = design::fit_line(
                                     ui.painter(),
                                     &active.project.name(),
                                     egui::FontId::proportional(theme.body_size),
                                     theme.muted,
-                                    (caption.width() - 24.0).clamp(1.0, 220.0),
+                                    title.width(),
                                 );
-                                if caption.width() > 44.0 {
-                                    ui.painter().galley(
-                                        caption.right_center()
-                                            - vec2(galley.size().x + 5.0, galley.size().y / 2.0),
-                                        galley,
-                                        theme.muted,
-                                    );
-                                }
+                                ui.painter().with_clip_rect(title).galley(
+                                    title.center() - galley.size() / 2.0,
+                                    galley,
+                                    theme.muted,
+                                );
                             }
                         }
                     });
@@ -483,6 +506,18 @@ impl Grid {
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
+                    if design::chrome_button(
+                        ui,
+                        theme,
+                        design::Icon::Sidebar,
+                        "Toggle sidebar",
+                        self.sidebar,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.sidebar = !self.sidebar;
+                    }
                     let projects = design::chrome_button(
                         ui,
                         theme,
@@ -566,11 +601,32 @@ impl Grid {
             .unwrap_or(theme.sidebar_width)
             .clamp(175.0, max_width);
         if progress >= 1.0 {
+            let resize = if self.keyboard_available(ctx) {
+                ctx.input_mut(|i| {
+                    let keys = egui::Modifiers::CTRL | egui::Modifiers::ALT;
+                    if i.consume_key(keys, egui::Key::ArrowLeft) {
+                        -16.0
+                    } else if i.consume_key(keys, egui::Key::ArrowRight) {
+                        16.0
+                    } else {
+                        0.0
+                    }
+                })
+            } else {
+                0.0
+            };
+            let range = if resize == 0.0 {
+                175.0..=max_width
+            } else {
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                let target = (width + resize).clamp(175.0, max_width);
+                target..=target
+            };
             let panel = egui::SidePanel::left("projects")
                 .resizable(true)
                 .show_separator_line(false)
                 .default_width(width)
-                .width_range(175.0..=max_width)
+                .width_range(range)
                 .frame(
                     egui::Frame::new()
                         .fill(theme.panel)
@@ -706,6 +762,9 @@ impl Grid {
                     let (_, row) = ui.allocate_space(vec2(ui.available_width(), 33.0));
                     let row_id = ui.id().with(&project.id);
                     let hit = ui.interact(row, row_id, Sense::click());
+                    if hit.gained_focus() {
+                        hit.scroll_to_me(None);
+                    }
                     hit.widget_info(|| {
                         WidgetInfo::selected(WidgetType::SelectableLabel, true, current, &name)
                     });
@@ -825,6 +884,45 @@ enum Direction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_bar_centers_project_name_at_different_window_widths() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let project = directory.path().join("Example project");
+        std::fs::create_dir(&project)?;
+        let mut grid = Grid::open(
+            directory.path().join("data"),
+            &ctx,
+            std::time::Instant::now(),
+        )?;
+        grid.add_project(project, false, &ctx);
+
+        for width in [750.0, 1536.0] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 460.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    grid.toolbar(ctx);
+                },
+            );
+            let title = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Example project" => {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .expect("the title bar displays the active project name");
+            let title_center = title.pos + title.galley.size() / 2.0;
+            assert!(title_center.distance(pos2(width / 2.0, TITLE_BAR_HEIGHT / 2.0)) < 1.0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn sidebar_reflows_gradually_in_both_directions() -> std::io::Result<()> {
