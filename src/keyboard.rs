@@ -186,7 +186,9 @@ fn keyboard_reaches_offscreen_files_and_actions() {
 
 impl Grid {
     pub(super) fn keyboard_available(&self, ctx: &Context) -> bool {
-        !self.search
+        self.organization.is_none()
+            && self.drop_choice.is_none()
+            && !self.search
             && self.preferences.is_none()
             && self.quick_preview.is_none()
             && self.deletion.is_none()
@@ -294,7 +296,13 @@ impl Grid {
             return;
         };
         let focused = ctx.memory(|m| m.focused());
-        let cards = &active.layout.cards;
+        let collapsed = active.collapsed_groups();
+        let cards: Vec<_> = active
+            .layout
+            .cards
+            .iter()
+            .filter(|card| !collapsed.contains_key(&card.id))
+            .collect();
         let current = cards
             .iter()
             .position(|c| focused == Some(ui.id().with(("card", c.id))));
@@ -316,8 +324,22 @@ impl Grid {
             _ => Vec2::ZERO,
         };
         if modifiers.alt && direction != Vec2::ZERO {
-            active.camera = None;
-            active.layout.pan = (Vec2::from(active.layout.pan) - direction * 64.).into();
+            let pan = Vec2::from(active.layout.pan);
+            let zoom = active.layout.zoom.unwrap_or(1.);
+            let target =
+                active.camera.as_ref().map_or(pan, |camera| camera.to_pan) - direction * 64.;
+            if ctx.style().animation_time > 0. {
+                active.camera = Some(super::CameraTransition {
+                    started: std::time::Instant::now(),
+                    from_pan: pan,
+                    to_pan: target,
+                    from_zoom: zoom,
+                    to_zoom: zoom,
+                });
+            } else {
+                active.layout.pan = target.into();
+                active.camera = None;
+            }
             active.mark_dirty(ctx);
             return;
         }

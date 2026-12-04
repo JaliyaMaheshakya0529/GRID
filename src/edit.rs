@@ -74,6 +74,45 @@ pub fn remember_field(response: &egui::Response) {
     }
 }
 
+fn set_file_clipboard(paths: &[std::path::PathBuf], moving: bool) -> Result<(), String> {
+    use clipboard_win::{Clipboard, raw};
+    use std::os::windows::ffi::OsStrExt;
+    let _clipboard = Clipboard::new_attempts(10).map_err(|e| e.to_string())?;
+    // CF_HDROP contains a DROPFILES header followed by a double-NUL wide path list.
+    let mut bytes = vec![0u8; 20];
+    bytes[..4].copy_from_slice(&20u32.to_le_bytes());
+    bytes[16] = 1;
+    for path in paths {
+        for unit in path.as_os_str().encode_wide().chain(Some(0)) {
+            bytes.extend(unit.to_le_bytes());
+        }
+    }
+    bytes.extend(0u16.to_le_bytes());
+    let effect = raw::register_format("Preferred DropEffect")
+        .ok_or("Could not register clipboard format")?;
+    raw::set(15, &bytes).map_err(|e| e.to_string())?;
+    raw::set_without_clear(
+        effect.get(),
+        &(if moving { 2u32 } else { 1u32 }).to_le_bytes(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn read_file_clipboard() -> Result<(Vec<std::path::PathBuf>, bool), String> {
+    use clipboard_win::{Clipboard, raw};
+    let _clipboard = Clipboard::new_attempts(10).map_err(|e| e.to_string())?;
+    let mut paths = Vec::new();
+    if !clipboard_win::is_format_avail(15) {
+        return Ok((paths, false));
+    }
+    raw::get_file_list_path(&mut paths).map_err(|e| e.to_string())?;
+    let mut bytes = [0; 4];
+    let moving = raw::register_format("Preferred DropEffect").is_some_and(|format| {
+        raw::get(format.get(), &mut bytes) == Ok(4) && u32::from_le_bytes(bytes) == 2
+    });
+    Ok((paths, moving))
+}
+
 impl Grid {
     fn selection_query(&self) -> Option<String> {
         if self.list {
@@ -99,14 +138,13 @@ impl Grid {
                         .active
                         .as_ref()
                         .is_some_and(|active| !active.selection.is_empty()),
-                    Command::Copy => self.active.as_ref().is_some_and(|active| {
+                    Command::Copy | Command::Cut => self.active.as_ref().is_some_and(|active| {
                         active
                             .selection
                             .iter()
                             .any(|id| active.layout.cards[active.by_id[id]].present)
                     }),
                     Command::Paste => self.active.is_some(),
-                    _ => false,
                 };
             if ui
                 .add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut))
@@ -158,6 +196,11 @@ impl Grid {
                         && let Some(active) = &mut self.active
                     {
                         active.select_all(&query);
+                        if !self.list {
+                            let collapsed = active.collapsed_groups();
+                            active.selection.retain(|id| !collapsed.contains_key(id));
+                            active.prune_selection();
+                        }
                     }
                 }
                 Command::DeselectAll => {
@@ -165,7 +208,7 @@ impl Grid {
                         active.clear_selection();
                     }
                 }
-                Command::Copy => {
+                Command::Copy | Command::Cut => {
                     let Some(active) = &self.active else { return };
                     let paths: Vec<_> = active
                         .layout
@@ -175,32 +218,38 @@ impl Grid {
                         .map(|card| active.project.root.join(&card.path))
                         .collect();
                     if !paths.is_empty() {
-                        match arboard::Clipboard::new()
-                            .and_then(|mut clipboard| clipboard.set().file_list(&paths))
-                        {
-                            Ok(()) => self.status = format!("Copied {} file(s).", paths.len()),
+                        match set_file_clipboard(&paths, matches!(command, Command::Cut)) {
+                            Ok(()) => {
+                                self.status = format!(
+                                    "{} {} file(s).",
+                                    if matches!(command, Command::Cut) {
+                                        "Cut"
+                                    } else {
+                                        "Copied"
+                                    },
+                                    paths.len()
+                                )
+                            }
                             Err(error) => self.status = format!("Could not copy files: {error}"),
                         }
                     }
                 }
                 Command::Paste => {
                     if self.active.is_some() {
-                        match arboard::Clipboard::new()
-                            .and_then(|mut clipboard| clipboard.get().file_list())
-                        {
-                            Ok(paths) if !paths.is_empty() => {
+                        match read_file_clipboard() {
+                            Ok((paths, moving)) if !paths.is_empty() => {
+                                self.move_import = moving;
                                 self.picker_import = paths;
-                                self.paste_import = true;
+                                self.paste_import = !moving;
                                 self.list = false;
                             }
-                            Ok(_) | Err(arboard::Error::ContentNotAvailable) => {
+                            Ok(_) => {
                                 self.status = "No files on the clipboard.".into();
                             }
                             Err(error) => self.status = format!("Could not paste files: {error}"),
                         }
                     }
                 }
-                Command::Cut => {}
             }
         }
     }
@@ -218,6 +267,7 @@ impl Grid {
         let command = ctx.input_mut(|input| {
             if shortcut(input, egui::Modifiers::CTRL, egui::Key::A) {
                 Some(Command::SelectAll)
+            } else if shortcut(input, egui::Modifiers::CTRL, egui::Key::X) || input.events.iter().any(|e|matches!(e,egui::Event::Cut)) { Some(Command::Cut)
             } else if shortcut(input, egui::Modifiers::CTRL, egui::Key::C)
                 || input
                     .events
@@ -240,7 +290,7 @@ impl Grid {
             }
         });
         if let Some(command) = command {
-            if matches!(command, Command::Copy) {
+            if matches!(command, Command::Copy | Command::Cut) {
                 self.select_focused_for_action();
             }
             self.run_edit(ctx, command, None);

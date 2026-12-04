@@ -8,7 +8,23 @@ use std::{
 };
 use walkdir::WalkDir;
 
-pub const FOLDERS: [&str; 5] = ["Images", "3D", "Design", "Archives", "Unsorted"];
+pub const FOLDERS: [&str; 8] = [
+    "Images",
+    "Video",
+    "Audio",
+    "Documents",
+    "3D",
+    "Design",
+    "Archives",
+    "Unsorted",
+];
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct VirtualFolder {
+    pub name: String,
+    pub expanded: bool,
+    pub members: HashSet<u64>,
+}
+
 pub const METADATA_TEMP_PREFIX: &str = ".grid-metadata-";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -77,6 +93,7 @@ impl Project {
 #[serde(default)]
 pub struct Layout {
     pub cards: Vec<Card>,
+    pub folders: Vec<VirtualFolder>,
     pub wires: Vec<Wire>,
     pub next_id: u64,
     pub pan: [f32; 2],
@@ -147,6 +164,9 @@ impl Layout {
                 true
             }
         });
+        for folder in &mut self.folders {
+            folder.members.retain(|id| !removed.contains(id));
+        }
         self.wires
             .retain(|wire| !removed.contains(&wire.from) && !removed.contains(&wire.to));
     }
@@ -264,6 +284,9 @@ pub fn category(path: &Path) -> &'static str {
     match extension(path).as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "tiff" | "tif" | "bmp" | "ico"
         | "avif" => "Images",
+        "mov" | "mp4" | "mkv" | "avi" | "webm" | "mxf" | "m4v" => "Video",
+        "wav" | "mp3" | "aac" | "flac" | "ogg" | "m4a" | "aiff" => "Audio",
+        "pdf" | "doc" | "docx" | "xlsx" | "pptx" | "odt" => "Documents",
         "blend" | "fbx" | "obj" | "glb" | "gltf" | "stl" => "3D",
         "psd" | "psb" | "ai" | "aseprite" | "xcf" | "kra" => "Design",
         "zip" | "7z" | "rar" | "gz" | "tar" => "Archives",
@@ -468,10 +491,15 @@ fn import_file(
         Err(_) if project.managed => root.join(category(&source)),
         Err(_) => root.join("Imports").join(category(&source)),
     };
+    ensure_folder(&root, &folder)?;
+    copy_to_folder(&root, &folder, &source, copy)
+}
+
+pub fn ensure_folder(root: &Path, folder: &Path) -> io::Result<()> {
     // Check every destination component before creating it. An existing link must
     // not redirect an import beyond the project folder.
     let relative_folder = folder.strip_prefix(&root).map_err(io::Error::other)?;
-    let mut current = root.clone();
+    let mut current = root.to_owned();
     for part in relative_folder {
         current.push(part);
         match fs::symlink_metadata(&current) {
@@ -497,6 +525,15 @@ fn import_file(
             Err(error) => return Err(error),
         }
     }
+    Ok(())
+}
+
+fn copy_to_folder(
+    root: &Path,
+    folder: &Path,
+    source: &Path,
+    copy: Option<&FileVisibility>,
+) -> io::Result<Imported> {
     let mut staged: Option<tempfile::NamedTempFile> = None;
     let original = source
         .file_name()
@@ -517,7 +554,7 @@ fn import_file(
         match fs::symlink_metadata(&candidate) {
             Ok(_) => {
                 let existing = candidate.canonicalize().ok();
-                let input = staged.as_ref().map_or(source.as_path(), |temp| temp.path());
+                let input = staged.as_ref().map_or(source, |temp| temp.path());
                 if let Some(relative) = existing
                     .as_deref()
                     .and_then(|path| path.strip_prefix(&root).ok())

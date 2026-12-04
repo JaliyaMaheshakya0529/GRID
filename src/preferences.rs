@@ -87,6 +87,8 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Select all matching files", "Ctrl+A"),
             ("Clear selection", "Esc"),
             ("Copy selected files", "Ctrl+C / Ctrl+Insert"),
+            ("Cut selected files", "Ctrl+X"),
+            ("Group selected cards", "Ctrl+G"),
             ("Import copied files", "Ctrl+V / Shift+Insert"),
             ("Review deletion", "Delete"),
         ],
@@ -101,7 +103,11 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Navigate without changing selection", "Ctrl+navigation key"),
             ("Move card or selection by 10", "Shift+arrow"),
             ("Move by 1", "Ctrl+Shift+arrow"),
-            ("Pan the canvas", "Alt+arrow"),
+            (
+                "Box select on empty canvas",
+                "Left-drag / Ctrl+left-drag to add",
+            ),
+            ("Pan the canvas", "Middle-drag / Alt+arrow"),
             ("Zoom in / out", "+ or = / −"),
             ("Fit all cards", "0"),
             (

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+clipboard-win = { version = "5.4", features = ["std"] }
 ab_glyph = '0.2'
 epaint_default_fonts = '0.33'
 arboard = { version = "3.7", default-features = false }
@@ -24,7 +25,7 @@ resvg = { version = "0.47", default-features = false, features = ["text", "raste
 
 tempfile = "3"
 
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 windows = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_Graphics_Gdi", "Data_Pdf", "Storage_Streams", "Foundation", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 zip = { version = "4", default-features = false, features = ["deflate"] }

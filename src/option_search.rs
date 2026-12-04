@@ -6,6 +6,7 @@ enum OptionAction {
     OpenFolder,
     Import,
     Refresh,
+    Rearrange,
     FindFiles,
     Sidebar,
     Canvas,
@@ -15,11 +16,12 @@ enum OptionAction {
     Preferences,
 }
 
-const OPTIONS: [(OptionAction, &str); 11] = [
+const OPTIONS: [(OptionAction, &str); 12] = [
     (OptionAction::NewProject, "New project"),
     (OptionAction::OpenFolder, "Open existing folder"),
     (OptionAction::Import, "Import files"),
     (OptionAction::Refresh, "Refresh files"),
+    (OptionAction::Rearrange, "Rearrange items"),
     (OptionAction::FindFiles, "Find files"),
     (OptionAction::Sidebar, "Toggle sidebar"),
     (OptionAction::Canvas, "Show canvas"),
@@ -42,6 +44,7 @@ impl Grid {
         self.search = false;
         self.option_search = Some(String::new());
         self.focus_option_search = true;
+        self.option_index = 0;
     }
 
     pub(super) fn option_search_dialog(&mut self, ctx: &egui::Context) {
@@ -54,17 +57,61 @@ impl Grid {
             .area(egui::Modal::default_area(egui::Id::new("option-search")).fade_in(false))
             .frame(design::dialog_frame(theme))
             .show(ctx, |ui| {
-                ui.set_width(440.0);
-                let close =
-                    design::dialog_header(ui, theme, "Search GRID", "Close GRID search", true);
+                ui.set_width(440.0_f32.min(ctx.content_rect().width() - 48.));
+                let close = design::dialog_header(
+                    ui,
+                    theme,
+                    "Command palette",
+                    "Close command palette",
+                    true,
+                );
+                let delta = ui.input_mut(|i| {
+                    if super::keyboard::repeating(i, egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        1
+                    } else if super::keyboard::repeating(
+                        i,
+                        egui::Modifiers::NONE,
+                        egui::Key::ArrowUp,
+                    ) {
+                        -1
+                    } else {
+                        0
+                    }
+                });
+                let pressed_enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let field =
                     design::text_field(ui, theme, &mut query, "Search options and projects…");
                 if std::mem::take(&mut self.focus_option_search) {
                     field.request_focus();
                 }
-                let enter = (field.has_focus() || field.lost_focus())
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let enter = (field.has_focus() || field.lost_focus()) && pressed_enter;
+                if field.changed() {
+                    self.option_index = 0;
+                }
                 let query = query.to_lowercase();
+                let count = OPTIONS
+                    .iter()
+                    .filter(|(a, label)| {
+                        self.option_enabled(*a)
+                            && storage::matches_search(&label.to_lowercase(), &query)
+                    })
+                    .count()
+                    + self
+                        .settings
+                        .projects
+                        .iter()
+                        .filter(|p| {
+                            storage::matches_search(
+                                &format!("project {}", p.name()).to_lowercase(),
+                                &query,
+                            )
+                        })
+                        .count();
+                self.option_index = self
+                    .option_index
+                    .saturating_add_signed(delta)
+                    .min(count.saturating_sub(1));
+                let mut index = 0;
                 egui::ScrollArea::vertical()
                     .max_height(310.0)
                     .auto_shrink([false, true])
@@ -77,13 +124,17 @@ impl Grid {
                                 {
                                     continue;
                                 }
-                                let response = ui.button(label);
-                                if response.gained_focus() {
+                                let response =
+                                    ui.selectable_label(index == self.option_index, label);
+                                if response.gained_focus()
+                                    || (delta != 0 && index == self.option_index)
+                                {
                                     response.scroll_to_me(None);
                                 }
-                                if response.clicked() || (enter && !has_results) {
+                                if response.clicked() || (enter && index == self.option_index) {
                                     chosen = Some(SearchResult::Option(action));
                                 }
+                                index += 1;
                                 has_results = true;
                             }
                             for project in &self.settings.projects {
@@ -95,14 +146,20 @@ impl Grid {
                                     continue;
                                 }
                                 let response = ui
-                                    .button(format!("Project · {name}"))
+                                    .selectable_label(
+                                        index == self.option_index,
+                                        format!("Project · {name}"),
+                                    )
                                     .on_hover_text(project.root.display().to_string());
-                                if response.gained_focus() {
+                                if response.gained_focus()
+                                    || (delta != 0 && index == self.option_index)
+                                {
                                     response.scroll_to_me(None);
                                 }
-                                if response.clicked() || (enter && !has_results) {
+                                if response.clicked() || (enter && index == self.option_index) {
                                     chosen = Some(SearchResult::Project(project.clone()));
                                 }
+                                index += 1;
                                 has_results = true;
                             }
                             if !has_results {
@@ -125,6 +182,7 @@ impl Grid {
     fn option_enabled(&self, action: OptionAction) -> bool {
         match action {
             OptionAction::Import
+            | OptionAction::Rearrange
             | OptionAction::Refresh
             | OptionAction::FindFiles
             | OptionAction::Files
@@ -140,8 +198,11 @@ impl Grid {
     fn run_option(&mut self, action: OptionAction, ctx: &egui::Context) {
         match action {
             OptionAction::NewProject => self.begin_new_project(),
-            OptionAction::OpenFolder => self.open_project_folder(ctx),
+            OptionAction::OpenFolder => {
+                self.open_project_folder(ctx);
+            }
             OptionAction::Import => self.pick_files_to_import(),
+            OptionAction::Rearrange => self.review_organization(false),
             OptionAction::Refresh => self.refresh_project(ctx),
             OptionAction::FindFiles => {
                 self.search = true;
@@ -176,4 +237,43 @@ impl Grid {
             OptionAction::Preferences => self.open_preferences(ctx),
         }
     }
+}
+
+#[test]
+fn palette_arrows_and_enter_run_the_highlighted_command() {
+    use eframe::App;
+    use egui::{Key, Modifiers};
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut grid = Grid::open(tmp.path().join("data"), &ctx, std::time::Instant::now()).unwrap();
+    grid.add_project(tmp.path().to_owned(), false, &ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut send = |grid: &mut Grid, events: Vec<egui::Event>| {
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| grid.update(ctx, &mut frame),
+        );
+    };
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    send(
+        &mut grid,
+        vec![key(Key::P, Modifiers::CTRL | Modifiers::SHIFT)],
+    );
+    send(&mut grid, vec![]);
+    send(&mut grid, vec![egui::Event::Text("show".into())]);
+    assert_eq!(grid.option_search.as_deref(), Some("show"));
+    // The second match is Show project files.
+    send(&mut grid, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+    send(&mut grid, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(grid.option_search.is_none());
+    assert!(grid.list);
 }

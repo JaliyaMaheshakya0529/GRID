@@ -1204,6 +1204,7 @@ dependencies = [
  "ab_glyph",
  "arboard",
  "base64",
+ "clipboard-win",
  "drag",
  "eframe",
  "epaint_default_fonts",

@@ -22,6 +22,7 @@ pub(super) struct Editor {
     bom: bool,
     error: String,
     pending_discard: Option<DiscardAction>,
+    restore_focus: bool,
 }
 
 impl Editor {
@@ -56,6 +57,7 @@ impl Editor {
             bom,
             error: String::new(),
             pending_discard: None,
+            restore_focus: false,
         })
     }
 
@@ -213,6 +215,22 @@ impl Grid {
             .preview_editor
             .as_ref()
             .and_then(|editor| editor.pending_discard);
+        let tab = confirmation.and_then(|_| {
+            use crate::keyboard::repeating;
+            let step = ctx.input_mut(|input| {
+                if repeating(input, egui::Modifiers::SHIFT, egui::Key::Tab) {
+                    Some(-1)
+                } else if repeating(input, egui::Modifiers::NONE, egui::Key::Tab) {
+                    Some(1)
+                } else {
+                    None
+                }
+            });
+            if step.is_some() {
+                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+            }
+            step
+        });
         let theme = self.theme;
         let viewport = ctx.content_rect().size();
         let bounds = egui::vec2(
@@ -259,6 +277,9 @@ impl Grid {
                                         .desired_width(bounds.x)
                                         .desired_rows(12),
                                 );
+                                if ui.is_enabled() && std::mem::take(&mut editor.restore_focus) {
+                                    response.request_focus();
+                                }
                                 edit::remember_field(&response);
                             });
                         if !editor.error.is_empty() {
@@ -356,25 +377,31 @@ impl Grid {
                                 egui::Button::new("Keep editing")
                                     .min_size(egui::vec2(0., discard.rect.height())),
                             );
-                            if ui.is_visible()
-                                && !ui.memory(|m| {
-                                    m.has_focus(keep.id)
-                                        || m.has_focus(discard.id)
-                                        || m.has_focus(close.id)
-                                })
-                            {
-                                keep.request_focus();
-                            }
-                            (discard.clicked(), keep.clicked())
+                            (discard, keep)
                         })
                         .inner;
-                    (discard, keep || close.clicked())
+                    if ui.is_visible() {
+                        // The footer is laid out right-to-left. Tab follows its visual order.
+                        let controls = [&close, &keep, &discard];
+                        let focused = controls.iter().position(|control| control.has_focus());
+                        match (focused, tab) {
+                            (Some(index), Some(step)) => {
+                                let next =
+                                    (index as isize + step).rem_euclid(controls.len() as isize);
+                                controls[next as usize].request_focus();
+                            }
+                            (None, _) => keep.request_focus(),
+                            _ => {}
+                        }
+                    }
+                    (discard.clicked(), keep.clicked() || close.clicked())
                 });
             if prompt.inner.0 {
                 self.discard_preview_edits(action);
             } else if prompt.inner.1 || prompt.should_close() {
                 if let Some(editor) = &mut self.preview_editor {
                     editor.pending_discard = None;
+                    editor.restore_focus = true;
                 }
             }
             return;
@@ -481,6 +508,26 @@ fn editor_close_confirms_unsaved_changes_and_keeps_the_original_file() -> io::Re
             .expect("editor panel");
         click(grid, top_right + egui::vec2(-36., 36.));
     };
+    let press = |grid: &mut Grid, key, modifiers| {
+        for pressed in [true, false] {
+            draw(
+                grid,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                }],
+            );
+        }
+    };
+    let focused_at = |point| {
+        let focused = ctx
+            .memory(|memory| memory.focused())
+            .expect("keyboard focus");
+        assert!(ctx.read_response(focused).unwrap().rect.contains(point));
+    };
     let choose = |grid: &mut Grid, label| {
         draw(grid, vec![]);
         draw(grid, vec![]);
@@ -502,6 +549,42 @@ fn editor_close_confirms_unsaved_changes_and_keeps_the_original_file() -> io::Re
         let discard = text_bounds("Discard changes");
         assert!((title.left() - message.left()).abs() <= 1.0);
         assert!((keep.center().y - discard.center().y).abs() <= 1.0);
+        if label == "Keep editing" {
+            let confirmation_close = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == fill && (350. ..400.).contains(&rect.rect.width()) =>
+                    {
+                        Some(rect.rect.right_top() + egui::vec2(-36., 36.))
+                    }
+                    _ => None,
+                })
+                .expect("confirmation panel");
+            focused_at(keep.center());
+            for (modifiers, point) in [
+                (egui::Modifiers::NONE, discard.center()),
+                (egui::Modifiers::NONE, confirmation_close),
+                (egui::Modifiers::NONE, keep.center()),
+                (egui::Modifiers::SHIFT, confirmation_close),
+                (egui::Modifiers::SHIFT, discard.center()),
+                (egui::Modifiers::SHIFT, keep.center()),
+            ] {
+                press(grid, egui::Key::Tab, modifiers);
+                focused_at(point);
+            }
+            press(grid, egui::Key::Enter, egui::Modifiers::NONE);
+            draw(grid, vec![]);
+            assert!(
+                grid.preview_editor
+                    .as_ref()
+                    .unwrap()
+                    .pending_discard
+                    .is_none()
+            );
+            assert!(edit::focused_editor(&ctx).is_some());
+            return;
+        }
         click(grid, text_bounds(label).center());
     };
 

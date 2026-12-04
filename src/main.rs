@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_accent;
+mod canvas_groups;
 mod chrome;
 mod connections;
 mod deletion;
@@ -12,6 +13,7 @@ mod keyboard;
 mod motion;
 mod office_thumbnail;
 mod option_search;
+mod organization;
 mod photoshop_preview;
 mod preferences;
 mod preview;
@@ -163,6 +165,8 @@ struct Active {
     arrivals: HashMap<u64, Instant>,
     camera: Option<CameraTransition>,
     scroll_pans: bool,
+    middle_pan: bool,
+    marquee: Option<(Pos2, bool)>,
 }
 
 impl Active {
@@ -172,6 +176,11 @@ impl Active {
         excluded: Vec<PathBuf>,
         ctx: &egui::Context,
     ) -> Self {
+        let mut grouped = HashSet::new();
+        for group in &mut layout.folders {
+            group.members.retain(|id| grouped.insert(*id));
+        }
+        layout.folders.retain(|group| !group.members.is_empty());
         for card in &mut layout.cards {
             card.search_text = Card::search_key(&card.path);
         }
@@ -206,6 +215,8 @@ impl Active {
             arrivals: HashMap::new(),
             camera: None,
             scroll_pans: false,
+            middle_pan: false,
+            marquee: None,
         };
         active.reindex();
         active.start_watcher(ctx);
@@ -496,6 +507,12 @@ struct Grid {
     center_on: Option<u64>,
     picker_import: Vec<PathBuf>,
     paste_import: bool,
+    move_import: bool,
+    right_hover: bool,
+    left_hover: bool,
+    drop_choice: Option<(Vec<PathBuf>, [f32; 2])>,
+    organization: Option<organization::Review>,
+    option_index: usize,
     new_project: Option<NewProject>,
     focus_new_project: bool,
     wire_gesture: connections::WireGesture,
@@ -574,6 +591,12 @@ impl Grid {
             center_on: None,
             picker_import: Vec::new(),
             paste_import: false,
+            move_import: false,
+            right_hover: false,
+            left_hover: false,
+            drop_choice: None,
+            organization: None,
+            option_index: 0,
             new_project: None,
             focus_new_project: false,
             wire_gesture: Default::default(),
@@ -652,6 +675,11 @@ impl Grid {
         self.export_handoff = None;
         self.file_query.clear();
         self.picker_import.clear();
+        self.organization = None;
+        self.drop_choice = None;
+        self.right_hover = false;
+        self.left_hover = false;
+        self.move_import = false;
         self.search = false;
         self.list = false;
         self.preview_editor = None;
@@ -741,6 +769,7 @@ impl Grid {
     ) {
         let Some(active) = &self.active else { return };
         let project = active.project.clone();
+        let moving = std::mem::take(&mut self.move_import);
         let paste_visibility = copy.then(|| active.layout.visibility.clone());
         let repaint = ctx.clone();
         let (sender, receiver) = mpsc::channel();
@@ -749,7 +778,11 @@ impl Grid {
             let results = paths
                 .into_iter()
                 .map(|path| {
-                    let result = if let Some(visibility) = &paste_visibility {
+                    let result = if moving {
+                        organization::move_item(&project, &path, false)
+                    } else if path.is_dir() {
+                        organization::copy_folder(&project, &path)
+                    } else if let Some(visibility) = &paste_visibility {
                         storage::copy_into_project(&project, &path, visibility)
                     } else {
                         storage::import(&project, &path)
@@ -819,6 +852,10 @@ impl Grid {
                 };
                 let active = self.active.as_mut().expect("Import project is active");
                 let full_path = active.project.root.join(&path);
+                if full_path.is_dir() {
+                    details.push(format!("Added folder {}", path.display()));
+                    continue;
+                }
                 if !full_path.is_file() {
                     details.push(format!(
                         "{} is no longer available in the project.",
@@ -867,12 +904,16 @@ impl Grid {
         }
     }
 
-    fn open_project_folder(&mut self, ctx: &egui::Context) {
+    fn open_project_folder(&mut self, ctx: &egui::Context) -> bool {
         if let Some(root) = rfd::FileDialog::new()
             .set_title("Open an existing project folder")
             .pick_folder()
         {
             self.add_project(root, false, ctx);
+            self.review_organization(true);
+            true
+        } else {
+            false
         }
     }
 
@@ -1175,13 +1216,19 @@ impl Grid {
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.keyboard_available(ctx)
+            && edit::focused_editor(ctx).is_none()
+            && ctx.input_mut(|i| keyboard::shortcut(i, egui::Modifiers::CTRL, egui::Key::G))
+            && let Some(active) = &mut self.active
+        {
+            active.group_selection(ctx, None);
+        }
         self.canvas_keys(ui);
-        let canvas_shortcuts = self.keyboard_available(ctx) && edit::focused_editor(ctx).is_none();
+        let canvas_input = self.keyboard_available(ctx);
+        let canvas_shortcuts = canvas_input && edit::focused_editor(ctx).is_none();
         let theme = self.theme;
         let rect = ui.max_rect();
-        let background = ui
-            .interact(rect, ui.id().with("canvas_drag"), Sense::click_and_drag())
-            .on_hover_cursor(egui::CursorIcon::Grab);
+        let background = ui.interact(rect, ui.id().with("canvas_drag"), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let Some(active) = &mut self.active else {
             return;
@@ -1193,7 +1240,11 @@ impl Grid {
             .center_on
             .take()
             .and_then(|id| active.by_id.get(&id).copied());
-        if background.clicked() {
+        if let Some(index) = focus {
+            active.expand_group_for(active.layout.cards[index].id, ctx);
+        }
+        let collapsed = active.collapsed_groups();
+        if background.clicked() && canvas_input {
             active.inspector.navigate(ctx.input(|i| i.time));
             active.clear_selection();
         }
@@ -1299,16 +1350,21 @@ impl Grid {
             target_pan = working_view.center() - rect.min - (point + card_size / 2.0) * zoom;
         }
         if fit && !active.layout.cards.is_empty() {
+            let card_bounds =
+                |card: &Card| Rect::from_min_size(pos2(card.point[0], card.point[1]), card_size);
             let bounds = active
                 .layout
                 .cards
                 .iter()
-                .fold(Rect::NOTHING, |bounds, card| {
-                    bounds.union(Rect::from_min_size(
-                        pos2(card.point[0], card.point[1]),
-                        card_size,
-                    ))
-                });
+                .filter(|card| !collapsed.contains_key(&card.id))
+                .map(card_bounds)
+                .chain(
+                    active
+                        .group_bounds(1., card_bounds)
+                        .into_iter()
+                        .map(|group| group.frame),
+                )
+                .fold(Rect::NOTHING, Rect::union);
             let usable = (rect.size() - vec2(72.0, 100.0)).max(Vec2::splat(1.0));
             target_zoom = (usable.x / bounds.width())
                 .min(usable.y / bounds.height())
@@ -1316,12 +1372,16 @@ impl Grid {
             target_pan = rect.center() - rect.min - bounds.center().to_vec2() * target_zoom;
         } else if scale != 1.0 {
             let center = rect.center() - rect.min;
-            let new_zoom = (zoom * scale).clamp(0.08, 2.0);
-            target_pan = center - (center - pan) * (new_zoom / zoom);
+            let (base_zoom, base_pan) = active
+                .camera
+                .as_ref()
+                .map_or((zoom, pan), |c| (c.to_zoom, c.to_pan));
+            let new_zoom = (base_zoom * scale).clamp(0.08, 2.0);
+            target_pan = center - (center - base_pan) * (new_zoom / base_zoom);
             target_zoom = new_zoom;
         }
         if focus.is_some() || fit || scale != 1.0 {
-            if focus.is_none() && animation && (target_pan != pan || target_zoom != zoom) {
+            if animation && (target_pan != pan || target_zoom != zoom) {
                 active.camera = Some(CameraTransition {
                     started: Instant::now(),
                     from_pan: pan,
@@ -1359,8 +1419,25 @@ impl Grid {
             (scroll.y * 0.003).exp()
         };
         let scroll_zoom = pinch * wheel_zoom;
-        let manual_pan = background.dragged_by(egui::PointerButton::Primary)
-            || background.dragged_by(egui::PointerButton::Middle);
+        let (middle_press, middle_held, pointer_delta) = ctx.input(|input| {
+            let press = input.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            });
+            (press, input.pointer.middle_down(), input.pointer.delta())
+        });
+        active.middle_pan = canvas_input
+            && middle_held
+            && (active.middle_pan || middle_press.is_some_and(unobstructed));
+        let manual_pan = active.middle_pan;
+        if manual_pan {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
         let pointer = ctx
             .pointer_hover_pos()
             .filter(|pos| unobstructed(*pos))
@@ -1391,7 +1468,9 @@ impl Grid {
             ctx.request_repaint();
         }
         if manual_pan {
-            pan += background.drag_delta();
+            if middle_press.is_none() {
+                pan += pointer_delta;
+            }
         }
         if let Some(pointer) = pointer.filter(|_| scroll_motion) {
             pan += scroll_pan;
@@ -1437,11 +1516,17 @@ impl Grid {
             && !self.search;
         if can_export && self.export_drag.is_none() && zoom >= 0.46 {
             if let Some(press) = press.filter(|&point| unobstructed(point)) {
-                let hit = active.layout.cards.iter().rev().find_map(|card| {
-                    let bounds = Rect::from_min_size(screen(card.point), card_size * zoom);
-                    let hit = bounds.expand((10.0 * zoom).clamp(2.0, 8.0)).intersect(rect);
-                    hit.contains(press).then_some((card, bounds))
-                });
+                let hit = active
+                    .layout
+                    .cards
+                    .iter()
+                    .rev()
+                    .filter(|card| !collapsed.contains_key(&card.id))
+                    .find_map(|card| {
+                        let bounds = Rect::from_min_size(screen(card.point), card_size * zoom);
+                        let hit = bounds.expand((10.0 * zoom).clamp(2.0, 8.0)).intersect(rect);
+                        hit.contains(press).then_some((card, bounds))
+                    });
                 if let Some((card, bounds)) = hit {
                     if card.present
                         && export_handle(bounds, rect, zoom, titles_only).contains(press)
@@ -1558,15 +1643,65 @@ impl Grid {
             );
             Rect::from_min_size(position, card_size * zoom)
         };
+        let focused_widget = ctx.memory(|m| m.focused());
+        let primary = egui::PointerButton::Primary;
+        if !canvas_input || manual_pan {
+            active.marquee = None;
+        } else if background.drag_started_by(primary) {
+            active.marquee = ctx.input(|input| {
+                input
+                    .pointer
+                    .press_origin()
+                    .map(|pos| (pos, input.modifiers.ctrl))
+            });
+        }
+        let marquee = active.marquee.and_then(|(start, additive)| {
+            let end = background
+                .interact_pointer_pos()
+                .or_else(|| ctx.pointer_latest_pos())?;
+            Some((Rect::from_two_pos(start, rect.clamp(end)), additive))
+        });
+        if background.drag_stopped_by(primary) {
+            if let Some((bounds, additive)) = marquee {
+                if !additive {
+                    active.clear_selection();
+                }
+                active.selection.extend(
+                    active
+                        .layout
+                        .cards
+                        .iter()
+                        .filter(|card| {
+                            card.present
+                                && !collapsed.contains_key(&card.id)
+                                && bounds.intersects(card_rect(card))
+                        })
+                        .map(|card| card.id),
+                );
+                if active.selected.is_none() {
+                    active.selected = active.selection.iter().copied().min();
+                }
+                active.inspector.navigate(ctx.input(|input| input.time));
+            }
+            active.marquee = None;
+        } else if !ctx.input(|input| input.pointer.primary_down()) {
+            active.marquee = None;
+        }
         let mut visible: Vec<_> = active
             .layout
             .cards
             .iter()
             .enumerate()
             .filter_map(|(index, card)| {
+                if collapsed.contains_key(&card.id) {
+                    return None;
+                }
                 let boundary = card_rect(card);
-                (rect.intersects(boundary) || export_preview.is_some_and(|(id, _)| id == card.id))
-                    .then_some((index, boundary))
+                (focus == Some(index)
+                    || focused_widget == Some(ui.id().with(("card", card.id)))
+                    || rect.intersects(boundary)
+                    || export_preview.is_some_and(|(id, _)| id == card.id))
+                .then_some((index, boundary))
             })
             .collect();
         if let Some((id, _)) = export_preview {
@@ -1616,16 +1751,27 @@ impl Grid {
                 false
             };
         design::canvas_background(theme, &painter, rect, pan, zoom);
+        let group_bounds = active.group_bounds(zoom, &card_rect);
+        active.paint_group_frames(&painter, &group_bounds, theme);
+        let endpoint = |id: u64, index: usize| {
+            collapsed.get(&id).map_or_else(
+                || card_rect(&active.layout.cards[index]),
+                |&group| group_bounds[group].header,
+            )
+        };
         let mut severed = Vec::new();
         for wire in &active.layout.wires {
             let Some((&from, &to)) = active.by_id.get(&wire.from).zip(active.by_id.get(&wire.to))
             else {
                 continue;
             };
-            let points = connections::curve(
-                card_rect(&active.layout.cards[from]),
-                card_rect(&active.layout.cards[to]),
-            );
+            if collapsed
+                .get(&wire.from)
+                .is_some_and(|group| Some(group) == collapsed.get(&wire.to))
+            {
+                continue;
+            }
+            let points = connections::curve(endpoint(wire.from, from), endpoint(wire.to, to));
             if connections::crosses(points, &cuts) {
                 severed.push((wire.from, wire.to));
                 continue;
@@ -1716,6 +1862,7 @@ impl Grid {
             true
         });
         let mut drag_selection = None;
+        let mut group_selection_from = None;
         let mut delete_card = None;
         let mut open = None;
         let preview = self.wire_gesture.preview();
@@ -1754,7 +1901,13 @@ impl Grid {
                 card_painter.multiply_opacity(0.36 + 0.64 * motion::travel(t));
             }
             let painter = card_painter;
-            let selected = active.selection.contains(&card.id);
+            let selected = marquee.map_or_else(
+                || active.selection.contains(&card.id),
+                |(bounds, additive)| {
+                    (card.present && bounds.intersects(card_rect))
+                        || (additive && active.selection.contains(&card.id))
+                },
+            );
             let can_draw_detail = zoom >= 0.46;
             let footer = Rect::from_min_max(
                 pos2(card_rect.left(), card_rect.bottom() - 35.0 * zoom),
@@ -1834,6 +1987,13 @@ impl Grid {
                         && design::menu_action(ui, theme, design::Icon::Open, "Open file")
                     {
                         open = Some(path.clone());
+                    }
+                    if ui
+                        .add(egui::Button::new("Group on canvas").shortcut_text("Ctrl+G"))
+                        .clicked()
+                    {
+                        group_selection_from = Some(card.id);
+                        ui.close();
                     }
                     if card.present {
                         ui.separator();
@@ -2084,6 +2244,20 @@ impl Grid {
                 egui::StrokeKind::Inside,
             );
         }
+        active.canvas_group_controls(ui, &painter, &group_bounds, zoom, theme);
+        if let Some((bounds, _)) = marquee {
+            painter.rect(
+                bounds,
+                3,
+                theme.accent.gamma_multiply(0.12),
+                Stroke::new(1.0_f32, theme.accent),
+                egui::StrokeKind::Inside,
+            );
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if let Some(id) = group_selection_from {
+            active.group_selection(ctx, Some(id));
+        }
         if let Some(id) = drag_selection {
             active.select(id, false);
         }
@@ -2118,6 +2292,9 @@ impl Grid {
         });
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if hovering {
+            self.right_hover |= organization::right_down();
+            self.left_hover |= primary_button_down();
+            ctx.request_repaint();
             painter.rect_stroke(
                 rect.shrink(5.0),
                 10,
@@ -2125,7 +2302,12 @@ impl Grid {
                 egui::StrokeKind::Inside,
             );
         }
-        if self.deletion.is_none() && self.new_project.is_none() && !dropped.is_empty() {
+        if self.deletion.is_none()
+            && self.new_project.is_none()
+            && self.organization.is_none()
+            && self.drop_choice.is_none()
+            && !dropped.is_empty()
+        {
             let pointer =
                 native_cursor(frame, ctx.pixels_per_point()).or_else(|| ctx.pointer_hover_pos());
             match pointer {
@@ -2134,9 +2316,18 @@ impl Grid {
                 }
                 _ => {
                     let point = (pointer.unwrap_or(rect.center()) - origin) / zoom;
-                    self.import_drop(dropped, [point.x, point.y], false, ctx);
+                    if self.right_hover || organization::right_down() || !self.left_hover {
+                        self.drop_choice = Some((dropped, [point.x, point.y]));
+                    } else {
+                        self.move_import = true;
+                        self.import_drop(dropped, [point.x, point.y], false, ctx);
+                    }
                 }
             }
+        }
+        if !hovering {
+            self.right_hover = false;
+            self.left_hover = false;
         }
         if let Some(id) = click {
             self.select_card(id, false, keyboard::toggle_selection(ctx))
@@ -2207,6 +2398,8 @@ impl Grid {
                     ui.set_width(390.0);
                     let close =
                         design::dialog_header(ui, theme, "New project", "Close new project", true);
+                    let existing = ui.button("Open existing folder…").clicked();
+                    ui.separator();
                     ui.label("Project name");
                     let field =
                         design::text_field(ui, theme, &mut project.name, "Name your project");
@@ -2250,10 +2443,13 @@ impl Grid {
                                 && field.lost_focus()
                                 && ui.input(|input| input.key_pressed(egui::Key::Enter));
                         let cancel = ui.button("Cancel").clicked();
-                        (create, cancel || close.clicked())
+                        (create, cancel || close.clicked(), existing)
                     })
                     .inner
                 });
+            if modal.inner.2 && self.open_project_folder(ctx) {
+                return;
+            }
             if !modal.inner.1 && !modal.should_close() {
                 if let Some(location) = project.location.as_ref().filter(|_| modal.inner.0) {
                     match storage::new_project(location, &project.name) {
@@ -2321,6 +2517,10 @@ impl eframe::App for Grid {
         let caption = self.toolbar(ctx);
         self.sidebar(ctx);
         if self.list {
+            if let Some(active) = &mut self.active {
+                active.marquee = None;
+                active.middle_pan = false;
+            }
             self.wire_gesture.cancel();
             self.export_drag = None;
         }
@@ -2374,6 +2574,7 @@ impl eframe::App for Grid {
             .inner;
         self.details(ctx, content);
         self.dialogs(ctx);
+        self.organization_dialog(ctx);
         self.option_search_dialog(ctx);
         self.delete_dialog(ctx);
         self.show_quick_preview(ctx);
@@ -3001,4 +3202,73 @@ mod tests {
         }
         false
     }
+}
+
+#[test]
+fn canvas_left_drag_selects_and_middle_drag_pans_over_cards() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = egui::Context::default();
+    let mut grid = Grid::open(dir.path().join("data"), &ctx, Instant::now())?;
+    grid.add_project(dir.path().to_owned(), false, &ctx);
+    let active = grid.active.as_mut().unwrap();
+    active.add_file("one.png".into(), Some([100., 100.]));
+    active.add_file("two.png".into(), Some([540., 100.]));
+    active.clear_selection();
+    let first = active.layout.cards[0].id;
+    let second = active.layout.cards[1].id;
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |grid: &mut Grid, events, modifiers| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 650.))),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| grid.canvas(ui, ctx, &mut frame));
+            },
+        );
+    };
+    let plain = egui::Modifiers::NONE;
+    let ctrl = egui::Modifiers::CTRL;
+    let click = |pos, button, pressed, modifiers| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers,
+    };
+    let primary = egui::PointerButton::Primary;
+    let middle = egui::PointerButton::Middle;
+    for (start, end, modifiers) in [
+        (pos2(40., 40.), pos2(410., 290.), plain),
+        (pos2(500., 40.), pos2(830., 290.), ctrl),
+    ] {
+        draw(&mut grid, vec![egui::Event::PointerMoved(start)], modifiers);
+        draw(
+            &mut grid,
+            vec![click(start, primary, true, modifiers)],
+            modifiers,
+        );
+        draw(&mut grid, vec![egui::Event::PointerMoved(end)], modifiers);
+        draw(
+            &mut grid,
+            vec![click(end, primary, false, modifiers)],
+            modifiers,
+        );
+    }
+    let active = grid.active.as_ref().unwrap();
+    assert_eq!(active.selection, [first, second].into());
+    assert_eq!(active.layout.pan, [0., 0.]);
+    let start = pos2(180., 170.);
+    let end = pos2(245., 205.);
+    draw(&mut grid, vec![egui::Event::PointerMoved(start)], plain);
+    draw(&mut grid, vec![click(start, middle, true, plain)], plain);
+    draw(&mut grid, vec![egui::Event::PointerMoved(end)], plain);
+    draw(&mut grid, vec![click(end, middle, false, plain)], plain);
+    let active = grid.active.as_ref().unwrap();
+    assert_eq!(active.selection, [first, second].into());
+    assert_eq!(active.layout.pan, [65., 35.]);
+    assert_eq!(active.layout.cards[0].point, [100., 100.]);
+    Ok(())
 }

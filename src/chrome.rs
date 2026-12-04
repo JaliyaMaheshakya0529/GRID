@@ -350,7 +350,7 @@ impl Grid {
                     .config(egui::containers::menu::MenuConfig::new().style(design::menu_style))
                     .ui(&mut navigation, |ui| {
                         ui.set_min_height(34.0);
-                        let file = ui.menu_button("File", |ui| self.file_menu(ui));
+                        let file = ui.menu_button("Files", |ui| self.file_menu(ui));
                         if self.keyboard_available(ctx)
                             && ctx.input_mut(|i| {
                                 crate::keyboard::shortcut(i, egui::Modifiers::NONE, egui::Key::F10)
@@ -367,7 +367,7 @@ impl Grid {
                         self.edit_menu_open = edit.inner.is_some();
                         ui.menu_button("View", |ui| self.view_menu(ui));
                         let help = ui.menu_button("Help", |ui| {
-                            if ui.button("Search…").clicked() {
+                            if ui.button("Command palette…    Ctrl+Shift+P").clicked() {
                                 ui.close();
                                 self.show_option_search();
                             }
@@ -377,7 +377,8 @@ impl Grid {
                                 self.open_preferences(ctx);
                             }
                             ui.separator();
-                            ui.label("Pan   Drag the background or scroll with two fingers");
+                            ui.label("Box select   Left-drag on empty canvas");
+                            ui.label("Pan   Middle-drag or scroll with two fingers");
                             ui.label("Zoom   Mouse wheel or pinch");
                             ui.label("Connect files   Shift + right-drag");
                             ui.label("Cut connections   Ctrl + right-drag");
@@ -449,6 +450,10 @@ impl Grid {
             self.pick_files_to_import();
         }
         if self.active.is_some() {
+            if ui.button("Rearrange items…").clicked() {
+                ui.close();
+                self.review_organization(false);
+            }
             if ui.button("Refresh files").clicked() {
                 self.refresh_project(&ctx);
                 ui.close();

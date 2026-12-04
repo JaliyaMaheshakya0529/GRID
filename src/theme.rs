@@ -71,7 +71,7 @@ impl Default for Theme {
             button_radius: 7.0,
             window_radius: 12.0,
             rail_width: 48.0,
-            sidebar_width: 254.0,
+            sidebar_width: 320.0,
             canvas_radius: 12.0,
             grid_spacing: 23.0,
         }

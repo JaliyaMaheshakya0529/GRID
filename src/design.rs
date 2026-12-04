@@ -693,7 +693,7 @@ pub fn empty_canvas(
     painter.text(
         center + vec2(0., 8.),
         egui::Align2::CENTER_CENTER,
-        "Drop files anywhere on the canvas.",
+        "Drop to move files here. Right-drag to choose copy or move.",
         display_font(13.),
         theme.muted,
     );
