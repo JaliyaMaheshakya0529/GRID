@@ -12,11 +12,10 @@ enum OptionAction {
     Files,
     ResetView,
     Restore,
-    EditTheme,
-    ReloadTheme,
+    Preferences,
 }
 
-const OPTIONS: [(OptionAction, &str); 12] = [
+const OPTIONS: [(OptionAction, &str); 11] = [
     (OptionAction::NewProject, "New project"),
     (OptionAction::OpenFolder, "Open existing folder"),
     (OptionAction::Import, "Import files"),
@@ -27,8 +26,10 @@ const OPTIONS: [(OptionAction, &str); 12] = [
     (OptionAction::Files, "Show project files"),
     (OptionAction::ResetView, "Reset canvas view"),
     (OptionAction::Restore, "Restore hidden files and folders"),
-    (OptionAction::EditTheme, "Open theme.css"),
-    (OptionAction::ReloadTheme, "Reload theme"),
+    (
+        OptionAction::Preferences,
+        "Preferences · Theme and keyboard shortcuts",
+    ),
 ];
 
 enum SearchResult {
@@ -54,7 +55,8 @@ impl Grid {
             .frame(design::dialog_frame(theme))
             .show(ctx, |ui| {
                 ui.set_width(440.0);
-                ui.label(design::heading(theme, "Search GRID", 22.0));
+                let close =
+                    design::dialog_header(ui, theme, "Search GRID", "Close GRID search", true);
                 let field =
                     design::text_field(ui, theme, &mut query, "Search options and projects…");
                 if std::mem::take(&mut self.focus_option_search) {
@@ -108,8 +110,9 @@ impl Grid {
                             }
                         });
                     });
+                close.clicked()
             });
-        if modal.should_close() {
+        if modal.inner || modal.should_close() {
             return;
         }
         match chosen {
@@ -170,16 +173,7 @@ impl Grid {
                     }
                 }
             }
-            OptionAction::EditTheme => {
-                if let Err(error) = self.open_theme() {
-                    self.status = error;
-                }
-            }
-            OptionAction::ReloadTheme => {
-                if let Err(error) = self.reload_theme(ctx) {
-                    self.status = error;
-                }
-            }
+            OptionAction::Preferences => self.open_preferences(ctx),
         }
     }
 }

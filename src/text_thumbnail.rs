@@ -23,7 +23,7 @@ pub(super) fn render(path: &Path, markdown: bool, resolution: u32) -> Option<Dyn
         .read_to_end(&mut bytes)
         .ok()?;
     let text = decode(&bytes)?;
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.replace("\r\n", "\n").replace(['\r', '\u{c}'], "\n");
     if markdown {
         markdown_page(&text, resolution)
     } else {
@@ -72,7 +72,7 @@ fn decode(bytes: &[u8]) -> Option<String> {
             }
         }
     };
-    (!text.chars().any(|c| c.is_control() && !c.is_whitespace())).then_some(text)
+    (!text.contains('\0')).then_some(text)
 }
 
 fn plain_page(text: &str, resolution: u32) -> Option<DynamicImage> {

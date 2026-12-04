@@ -1,186 +1,117 @@
 use eframe::egui::Color32;
-use std::{fs, io, path::Path};
 
-macro_rules! theme {
-    (colors { $($color:ident => $color_name:literal : $color_default:literal),* $(,)? }
-     lengths { $($length:ident => $length_name:literal : $length_default:literal, $min:literal ..= $max:literal);* $(;)? }) => {
-        pub const STYLESHEET: &str = concat!(
-            "/* Edit these values, then choose View → Theme → Reload theme in GRID. */\n",
-            ":root {\n",
-            $("  ", $color_name, ": ", $color_default, ";\n",)*
-            $("  ", $length_name, ": ", $length_default, ";\n",)*
-            "}\n",
-        );
-
-        #[derive(Clone, Copy)]
-        pub struct Theme {
-            $(pub $color: Color32,)*
-            $(pub $length: f32,)*
-        }
-
-        impl Theme {
-            fn parse(css: &str, fallback: Option<Self>) -> Result<Self, String> {
-                let mut properties = declarations(css)?;
-                let theme = Self {
-                    $($color: read_property(&mut properties, $color_name, fallback.map(|theme| theme.$color), parse_color)?,)*
-                    $($length: read_property(&mut properties, $length_name, fallback.map(|theme| theme.$length),
-                        |value| parse_length(value, $min..=$max))?,)*
-                };
-                if let Some((name, _)) = properties.first() {
-                    return Err(format!("Unknown property {name}."));
-                }
-                Ok(theme)
-            }
-        }
-    };
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Mode {
+    #[default]
+    Dark,
+    Light,
 }
 
-theme! {
-    colors {
-        background => "--background": "#101011",
-        panel => "--panel": "#181819",
-        card => "--card": "#242426",
-        border => "--border": "#333335",
-        text => "--text": "#d5d4d6",
-        muted => "--muted": "#a09fa3",
-        accent => "--accent": "#d3cfd8",
-        accent_text => "--accent-text": "#151516",
-        danger => "--danger": "#ffafa9",
-        input => "--input": "#151516",
-        hover => "--hover": "#28282b",
-        pressed => "--pressed": "#39383c",
-        selection => "--selection": "#39373e",
-        project_selection => "--project-selection": "#2c2b2e",
-        grid_dot => "--grid-dot": "#2d2d30",
-        wire => "--wire": "#777481",
-        card_hover => "--card-hover": "#2e2d32",
-        card_label => "--card-label": "#161618ee",
-    }
-    lengths {
-        body_size => "--body-size": "14px", 10.0..=24.0;
-        button_size => "--button-size": "13.5px", 10.0..=24.0;
-        heading_size => "--heading-size": "21px", 14.0..=32.0;
-        gap => "--gap": "8px", 0.0..=16.0;
-        button_radius => "--button-radius": "7px", 0.0..=24.0;
-        window_radius => "--window-radius": "12px", 0.0..=32.0;
-        rail_width => "--rail-width": "48px", 46.0..=64.0;
-        sidebar_width => "--sidebar-width": "254px", 190.0..=320.0;
-        canvas_radius => "--canvas-radius": "12px", 0.0..=24.0;
-        grid_spacing => "--grid-spacing": "23px", 14.0..=42.0;
-    }
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub mode: Mode,
+    pub focus: Color32,
+    pub background: Color32,
+    pub panel: Color32,
+    pub card: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub accent_text: Color32,
+    pub danger: Color32,
+    pub input: Color32,
+    pub hover: Color32,
+    pub pressed: Color32,
+    pub selection: Color32,
+    pub project_selection: Color32,
+    pub grid_dot: Color32,
+    pub wire: Color32,
+    pub card_hover: Color32,
+    pub card_label: Color32,
+    pub body_size: f32,
+    pub button_size: f32,
+    pub heading_size: f32,
+    pub gap: f32,
+    pub button_radius: f32,
+    pub window_radius: f32,
+    pub rail_width: f32,
+    pub sidebar_width: f32,
+    pub canvas_radius: f32,
+    pub grid_spacing: f32,
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::parse(STYLESHEET, None).expect("The bundled GRID stylesheet must be valid")
+        Self {
+            mode: Mode::Dark,
+            focus: Color32::from_rgb(97, 193, 255),
+            background: Color32::from_rgb(16, 16, 17),
+            panel: Color32::from_rgb(24, 24, 25),
+            card: Color32::from_rgb(36, 36, 38),
+            border: Color32::from_rgb(51, 51, 53),
+            text: Color32::from_rgb(213, 212, 214),
+            muted: Color32::from_rgb(160, 159, 163),
+            accent: Color32::from_rgb(211, 207, 216),
+            accent_text: Color32::from_rgb(21, 21, 22),
+            danger: Color32::from_rgb(255, 175, 169),
+            input: Color32::from_rgb(21, 21, 22),
+            hover: Color32::from_rgb(40, 40, 43),
+            pressed: Color32::from_rgb(57, 56, 60),
+            selection: Color32::from_rgb(57, 55, 62),
+            project_selection: Color32::from_rgb(44, 43, 46),
+            grid_dot: Color32::from_rgb(45, 45, 48),
+            wire: Color32::from_rgb(119, 116, 129),
+            card_hover: Color32::from_rgb(46, 45, 50),
+            card_label: Color32::from_rgba_unmultiplied(22, 22, 24, 238),
+            body_size: 14.0,
+            button_size: 13.5,
+            heading_size: 21.0,
+            gap: 8.0,
+            button_radius: 7.0,
+            window_radius: 12.0,
+            rail_width: 48.0,
+            sidebar_width: 254.0,
+            canvas_radius: 12.0,
+            grid_spacing: 23.0,
+        }
     }
 }
 
 impl Theme {
-    pub fn load(path: &Path) -> Result<Self, String> {
-        match fs::read_to_string(path) {
-            Ok(css) => Self::parse(&css, Some(Self::default())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error.to_string()),
+    pub fn new(mode: Mode) -> Self {
+        match mode {
+            Mode::Dark => Self::default(),
+            Mode::Light => Self {
+                mode,
+                focus: Color32::from_rgb(0, 86, 201),
+                background: Color32::from_rgb(244, 246, 250),
+                panel: Color32::from_rgb(255, 255, 255),
+                card: Color32::from_rgb(238, 241, 246),
+                border: Color32::from_rgb(196, 204, 216),
+                text: Color32::from_rgb(25, 34, 49),
+                muted: Color32::from_rgb(83, 97, 118),
+                accent: Color32::from_rgb(41, 61, 101),
+                accent_text: Color32::from_rgb(255, 255, 255),
+                danger: Color32::from_rgb(173, 32, 55),
+                input: Color32::from_rgb(247, 249, 252),
+                hover: Color32::from_rgb(226, 232, 242),
+                pressed: Color32::from_rgb(205, 216, 235),
+                selection: Color32::from_rgb(198, 218, 249),
+                project_selection: Color32::from_rgb(220, 231, 249),
+                grid_dot: Color32::from_rgb(211, 218, 229),
+                wire: Color32::from_rgb(89, 108, 138),
+                card_hover: Color32::from_rgb(228, 235, 246),
+                card_label: Color32::from_rgb(255, 255, 255),
+                ..Self::default()
+            },
         }
     }
-}
 
-fn declarations(css: &str) -> Result<Vec<(String, String)>, String> {
-    let mut rest = css.trim_start_matches('\u{feff}');
-    let mut css = String::new();
-    while let Some((before, after)) = rest.split_once("/*") {
-        css.push_str(before);
-        css.push(' ');
-        rest = after
-            .split_once("*/")
-            .ok_or("Close the CSS comment with */.")?
-            .1;
-    }
-    css.push_str(rest);
-    let block = css
-        .trim()
-        .strip_prefix(":root")
-        .and_then(|body| body.trim_start().strip_prefix('{'))
-        .and_then(|body| body.strip_suffix('}'))
-        .ok_or("Use a single :root { ... } block.")?;
-    block
-        .split(';')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let (name, value) = line
-                .split_once(':')
-                .ok_or("Expected a property and value.")?;
-            Ok((name.trim().to_owned(), value.trim().to_owned()))
-        })
-        .collect()
-}
-
-fn read_property<T>(
-    declarations: &mut Vec<(String, String)>,
-    name: &str,
-    fallback: Option<T>,
-    parse: impl Fn(&str) -> Option<T>,
-) -> Result<T, String> {
-    let mut value = fallback;
-    for (_, declaration) in declarations.extract_if(.., |(key, _)| key == name) {
-        value = Some(
-            parse(&declaration)
-                .ok_or_else(|| format!("Invalid value for {name}: {declaration}"))?,
-        );
-    }
-    value.ok_or_else(|| format!("Missing property {name}."))
-}
-
-fn parse_color(value: &str) -> Option<Color32> {
-    let hex = value.strip_prefix('#')?;
-    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let number = u32::from_str_radix(hex, 16).ok()?;
-    let [_, red, green, blue] = number.to_be_bytes();
-    match hex.len() {
-        3 => Some(Color32::from_rgb(
-            (green & 15) * 17,
-            (blue >> 4) * 17,
-            (blue & 15) * 17,
-        )),
-        6 => Some(Color32::from_rgb(red, green, blue)),
-        8 => {
-            let [red, green, blue, alpha] = number.to_be_bytes();
-            Some(Color32::from_rgba_unmultiplied(red, green, blue, alpha))
+    pub fn file_color(self, tint: Color32) -> Color32 {
+        match self.mode {
+            Mode::Dark => tint,
+            Mode::Light => tint.lerp_to_gamma(self.text, 0.65),
         }
-        _ => None,
-    }
-}
-
-fn parse_length(value: &str, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
-    let number = if value == "0" {
-        0.0
-    } else {
-        value.strip_suffix("px")?.parse().ok()?
-    };
-    range.contains(&number).then_some(number)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn accepts_css_overrides_and_keeps_defaults_for_omitted_properties() {
-        let base = Theme::default();
-        let theme = Theme::parse(
-            ":root { /* color */ --accent: #abc; --card: #00000080; --gap: 12px }",
-            Some(base),
-        )
-        .unwrap();
-        assert_eq!(theme.accent, Color32::from_rgb(0xaa, 0xbb, 0xcc));
-        assert_eq!(theme.card.a(), 128);
-        assert_eq!(theme.gap, 12.0);
-        assert_eq!(theme.body_size, base.body_size);
-        assert!(Theme::parse(":root { --accent: pink }", Some(base)).is_err());
-        assert!(Theme::parse(":root { --gap: -1px }", Some(base)).is_err());
     }
 }

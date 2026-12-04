@@ -238,7 +238,11 @@ impl Thumbnails {
             Size::Detailed => &[Size::Preview, Size::Compact],
             Size::Preview => &[Size::Detailed, Size::Compact],
         };
+        let text_layout = matches!(super::storage::extension(&key.path).as_str(), "txt" | "md");
         let fallback = fallbacks.iter().find_map(|&size| {
+            if text_layout && (size == Size::Preview || key.size == Size::Preview) {
+                return None;
+            }
             self.textures
                 .get_mut(&Key {
                     path: key.path.clone(),
@@ -466,10 +470,10 @@ struct Header {
 
 fn document_preview_version(path: &Path) -> u8 {
     let extension = super::storage::extension(path);
-    u8::from(
-        matches!(extension.as_str(), "txt" | "md")
-            || super::office_thumbnail::supported(&extension),
-    )
+    match extension.as_str() {
+        "txt" | "md" => 2,
+        _ => u8::from(super::office_thumbnail::supported(&extension)),
+    }
 }
 
 struct DiskCache {

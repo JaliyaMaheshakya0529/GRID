@@ -14,6 +14,8 @@ pub const METADATA_TEMP_PREFIX: &str = ".grid-metadata-";
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub appearance: crate::theme::Mode,
+    pub canvas_titles_only: bool,
     pub version: u32,
     pub projects: Vec<Project>,
     pub active_project: Option<String>,

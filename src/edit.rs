@@ -116,6 +116,14 @@ impl Grid {
                 self.run_edit(ui.ctx(), command, target);
             }
         }
+        ui.separator();
+        if ui
+            .add(egui::Button::new("Preferences").shortcut_text("Ctrl+,"))
+            .clicked()
+        {
+            ui.close();
+            self.open_preferences(ui.ctx());
+        }
     }
 
     pub(super) fn run_edit(
@@ -198,27 +206,19 @@ impl Grid {
     }
 
     pub(super) fn canvas_edit_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.quick_preview.is_some()
-            || self.search
-            || self.new_project.is_some()
-            || self.option_search.is_some()
-            || self.deletion.is_some()
-            || self.wire_gesture.in_progress()
-            || self.export_drag.is_some()
-            || self.export_handoff.is_some()
-            || egui::Popup::is_any_open(ctx)
-            || focused_editor(ctx).is_some()
-        {
+        if !self.keyboard_available(ctx) || focused_editor(ctx).is_some() {
             return;
         }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
+        use crate::keyboard::shortcut;
+        if ctx.input_mut(|input| shortcut(input, egui::Modifiers::NONE, egui::Key::Delete)) {
+            self.select_focused_for_action();
             self.confirm_selected_files();
             return;
         }
         let command = ctx.input_mut(|input| {
-            if input.consume_key(egui::Modifiers::CTRL, egui::Key::A) {
+            if shortcut(input, egui::Modifiers::CTRL, egui::Key::A) {
                 Some(Command::SelectAll)
-            } else if input.consume_key(egui::Modifiers::CTRL, egui::Key::C)
+            } else if shortcut(input, egui::Modifiers::CTRL, egui::Key::C)
                 || input
                     .events
                     .iter()
@@ -228,17 +228,32 @@ impl Grid {
             // The Windows egui backend consumes the press while reading text from
             // the clipboard. The release is still available for file-list pastes.
             } else if input.events.iter().any(|event| {
-                matches!(event, egui::Event::Key { key: egui::Key::V, pressed: false, modifiers, .. } if modifiers.ctrl && !modifiers.alt && !modifiers.shift)
+                matches!(event, egui::Event::Key { key, pressed: false, modifiers, .. }
+                    if (*key == egui::Key::V && modifiers.matches_exact(egui::Modifiers::CTRL))
+                    || (*key == egui::Key::Insert && modifiers.matches_exact(egui::Modifiers::SHIFT)))
             }) {
                 Some(Command::Paste)
-            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+            } else if shortcut(input, egui::Modifiers::NONE, egui::Key::Escape) {
                 Some(Command::DeselectAll)
             } else {
                 None
             }
         });
         if let Some(command) = command {
+            if matches!(command, Command::Copy) {
+                self.select_focused_for_action();
+            }
             self.run_edit(ctx, command, None);
+        }
+    }
+
+    fn select_focused_for_action(&mut self) {
+        if let Some(id) = self.focused_file
+            && let Some(active) = &mut self.active
+            && active.by_id.contains_key(&id)
+            && !active.selection.contains(&id)
+        {
+            active.select(id, false);
         }
     }
 }

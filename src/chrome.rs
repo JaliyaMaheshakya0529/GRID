@@ -56,7 +56,11 @@ fn window_controls(ui: &mut Ui, theme: Theme, area: Rect, maximized: bool) {
             ui.painter(),
             rect,
             icon,
-            theme.text.lerp_to_gamma(egui::Color32::WHITE, hover),
+            if closing {
+                theme.text.lerp_to_gamma(egui::Color32::WHITE, hover)
+            } else {
+                theme.text
+            },
         );
         if response.on_hover_text(label).clicked() {
             ui.ctx().send_viewport_cmd(command);
@@ -349,8 +353,7 @@ impl Grid {
                         let file = ui.menu_button("File", |ui| self.file_menu(ui));
                         if self.keyboard_available(ctx)
                             && ctx.input_mut(|i| {
-                                !i.modifiers.shift
-                                    && i.consume_key(egui::Modifiers::NONE, egui::Key::F10)
+                                crate::keyboard::shortcut(i, egui::Modifiers::NONE, egui::Key::F10)
                             })
                         {
                             file.response.request_focus();
@@ -369,20 +372,11 @@ impl Grid {
                                 self.show_option_search();
                             }
                             ui.separator();
-                            ui.label("Find files   Ctrl+K");
-                            ui.label("Controls   Tab / Shift+Tab, Enter or Space, Esc");
-                            ui.label("Menus   F10     Search options   Ctrl+Shift+P");
-                            ui.label("Canvas   F6     Details   F2     Item actions   Shift+F10");
-                            ui.label("Select   Arrows, Page Up / Down, Home / End");
-                            ui.label(
-                                "Focus only   Ctrl+navigation     Toggle selection   Ctrl+Enter",
-                            );
-                            ui.label("Open   Enter     Preview   Space     Copy files   Ctrl+C");
-                            ui.label("Move   Shift+arrows     Fine move   Ctrl+Shift+arrows");
-                            ui.label("Pan   Alt+arrows     Zoom   + / −     Fit   0");
-                            ui.label("Resize sidebar   Ctrl+Alt+Left / Right");
-                            ui.label("Connect   Select one, Ctrl+arrow to another, Ctrl+L");
-                            ui.label("Rename or remove connections   F2, then Tab");
+                            if ui.button("Keyboard shortcuts…").clicked() {
+                                ui.close();
+                                self.open_preferences(ctx);
+                            }
+                            ui.separator();
                             ui.label("Pan   Drag the background or scroll with two fingers");
                             ui.label("Zoom   Mouse wheel or pinch");
                             ui.label("Connect files   Shift + right-drag");
@@ -488,8 +482,6 @@ impl Grid {
                 ui.close();
             }
         }
-        ui.separator();
-        self.theme_menu(ui);
     }
 
     pub(super) fn sidebar(&mut self, ctx: &egui::Context) {
@@ -604,9 +596,9 @@ impl Grid {
             let resize = if self.keyboard_available(ctx) {
                 ctx.input_mut(|i| {
                     let keys = egui::Modifiers::CTRL | egui::Modifiers::ALT;
-                    if i.consume_key(keys, egui::Key::ArrowLeft) {
+                    if crate::keyboard::repeating(i, keys, egui::Key::ArrowLeft) {
                         -16.0
-                    } else if i.consume_key(keys, egui::Key::ArrowRight) {
+                    } else if crate::keyboard::repeating(i, keys, egui::Key::ArrowRight) {
                         16.0
                     } else {
                         0.0

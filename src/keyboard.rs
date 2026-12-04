@@ -1,6 +1,58 @@
 use super::{Grid, Theme, egui, vec2};
 use egui::{Context, Key, Modifiers, Response, Vec2};
 
+// Match the modifiers on the event, even if a modifier was released in the same frame.
+pub(super) fn shortcut(input: &mut egui::InputState, modifiers: Modifiers, key: Key) -> bool {
+    take_key(input, modifiers, key, false)
+}
+
+pub(super) fn repeating(input: &mut egui::InputState, modifiers: Modifiers, key: Key) -> bool {
+    take_key(input, modifiers, key, true)
+}
+
+fn take_key(
+    input: &mut egui::InputState,
+    modifiers: Modifiers,
+    key: Key,
+    repeatable: bool,
+) -> bool {
+    let mut triggered = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key {
+            key: pressed,
+            modifiers: held,
+            pressed: true,
+            repeat,
+            ..
+        } = event
+            && *pressed == key
+            && held.matches_exact(modifiers)
+        {
+            triggered |= repeatable || !repeat;
+            return false;
+        }
+        true
+    });
+    triggered
+}
+
+pub(super) fn toggle_selection(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        i.events
+            .iter()
+            .find_map(|event| match event {
+                egui::Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some(modifiers.ctrl),
+                _ => None,
+            })
+            .unwrap_or(i.modifiers.ctrl)
+    })
+}
+
 pub(super) fn enter(r: &Response) -> bool {
     r.has_focus() && r.ctx.input(|i| i.key_pressed(Key::Enter))
 }
@@ -19,12 +71,15 @@ pub(super) fn paint_focus(ctx: &Context, theme: Theme) {
         && hit.has_focus()
         && hit.interact_rect.is_positive()
     {
-        ctx.layer_painter(hit.layer_id).rect_stroke(
-            hit.interact_rect.shrink(1.0),
-            5,
-            egui::Stroke::new(2.0_f32, theme.accent),
-            egui::StrokeKind::Inside,
-        );
+        let painter = ctx.layer_painter(hit.layer_id);
+        for (width, color) in [(4.0_f32, theme.panel), (2.5, theme.focus)] {
+            painter.rect_stroke(
+                hit.interact_rect,
+                6,
+                egui::Stroke::new(width, color),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
 }
 
@@ -48,7 +103,7 @@ fn keyboard_reaches_offscreen_files_and_actions() {
     let mut frame = eframe::Frame::_new_kittest();
     let mut press = |grid: &mut Grid, key, modifiers| {
         for pressed in [true, false] {
-            let _ = ctx.run(
+            let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -66,6 +121,11 @@ fn keyboard_reaches_offscreen_files_and_actions() {
                 },
                 |ctx| grid.update(ctx, &mut frame),
             );
+            if key == Key::F6 && !pressed {
+                assert!(output.shapes.iter().any(|s|
+                    matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == grid.theme.focus)
+                ));
+            }
         }
     };
     press(&mut grid, Key::F6, Modifiers::NONE);
@@ -100,11 +160,34 @@ fn keyboard_reaches_offscreen_files_and_actions() {
     press(&mut grid, Key::F10, Modifiers::NONE);
     press(&mut grid, Key::Enter, Modifiers::NONE);
     assert!(egui::Popup::is_any_open(&ctx));
+    press(&mut grid, Key::Escape, Modifiers::NONE);
+    press(&mut grid, Key::K, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(!grid.search);
+    press(&mut grid, Key::Comma, Modifiers::CTRL);
+    assert!(grid.preferences.is_some());
+    press(&mut grid, Key::K, Modifiers::CTRL);
+    press(&mut grid, Key::Delete, Modifiers::NONE);
+    assert!(!grid.search && grid.deletion.is_none());
+    assert_eq!(grid.theme.mode, crate::theme::Mode::Dark);
+    press(&mut grid, Key::Tab, Modifiers::NONE);
+    press(&mut grid, Key::Enter, Modifiers::NONE);
+    assert_eq!(grid.theme.mode, crate::theme::Mode::Light);
+    press(&mut grid, Key::Escape, Modifiers::NONE);
+    assert!(grid.preferences.is_none());
+    press(&mut grid, Key::F6, Modifiers::NONE);
+    let reopened = Grid::open(
+        dir.path().join("data"),
+        &Context::default(),
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(reopened.theme.mode, crate::theme::Mode::Light);
 }
 
 impl Grid {
     pub(super) fn keyboard_available(&self, ctx: &Context) -> bool {
         !self.search
+            && self.preferences.is_none()
             && self.quick_preview.is_none()
             && self.deletion.is_none()
             && self.new_project.is_none()
@@ -116,12 +199,45 @@ impl Grid {
     }
 
     pub(super) fn keyboard_shortcuts(&mut self, ctx: &Context) {
+        // Reserve Ctrl+K in every view. TextEdit otherwise deletes to the end
+        // of the paragraph when Find is unavailable, including in the editor.
+        let find = ctx.input_mut(|i| {
+            let find = shortcut(i, Modifiers::CTRL, Key::K);
+            shortcut(i, Modifiers::CTRL | Modifiers::SHIFT, Key::K);
+            find
+        });
+        if super::edit::focused_editor(ctx).is_none() {
+            ctx.input_mut(|i| {
+                i.events.retain(|event| {
+                    if let egui::Event::Key {
+                        key: key @ (Key::Enter | Key::Space),
+                        pressed: true,
+                        repeat,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        return !repeat
+                            && (modifiers.matches_exact(Modifiers::NONE)
+                                || (*key == Key::Enter
+                                    && self.focused_file.is_some()
+                                    && modifiers.matches_exact(Modifiers::CTRL)));
+                    }
+                    true
+                })
+            });
+        }
         if !self.keyboard_available(ctx) {
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::P)) {
+        if ctx.input_mut(|i| shortcut(i, Modifiers::CTRL, Key::Comma)) {
+            self.open_preferences(ctx);
+        } else if self.active.is_some() && find {
+            self.search = true;
+            self.focus_search = true;
+        } else if ctx.input_mut(|i| shortcut(i, Modifiers::CTRL | Modifiers::SHIFT, Key::P)) {
             self.show_option_search();
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
+        } else if ctx.input_mut(|i| shortcut(i, Modifiers::NONE, Key::F6)) {
             if let Some(active) = &self.active {
                 self.list = false;
                 self.center_on = active
@@ -133,20 +249,12 @@ impl Grid {
             && let Some(active) = &mut self.active
             && active.by_id.contains_key(&id)
         {
-            if ctx.input(|i| {
-                i.key_pressed(Key::Delete)
-                    || i.events.iter().any(|e| matches!(e, egui::Event::Copy))
-                    || (i.modifiers.ctrl && i.key_pressed(Key::C))
-            }) && !active.selection.contains(&id)
-            {
-                active.select(id, false);
-            }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+            if ctx.input_mut(|i| shortcut(i, Modifiers::NONE, Key::F2)) {
                 active.select(id, false);
                 active.inspector.open();
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("focus-details"), id));
             }
-            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::L))
+            if ctx.input_mut(|i| shortcut(i, Modifiers::CTRL, Key::L))
                 && let Some(from) = active.selected.filter(|&from| from != id)
             {
                 active.connect(from, id, ctx);
@@ -172,7 +280,17 @@ impl Grid {
             Key::PageUp,
             Key::PageDown,
         ];
-        let Some(key) = ctx.input(|i| keys.into_iter().find(|&k| i.key_pressed(k))) else {
+        let Some((key, modifiers)) = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if keys.contains(key) => Some((*key, *modifiers)),
+                _ => None,
+            })
+        }) else {
             return;
         };
         let focused = ctx.memory(|m| m.focused());
@@ -183,8 +301,12 @@ impl Grid {
         if current.is_none() && focused.is_some() && focused != Some(ui.id().with("canvas_drag")) {
             return;
         }
-        let modifiers = ctx.input(|i| i.modifiers);
-        ctx.input_mut(|i| i.consume_key(modifiers, key));
+        if (modifiers.alt && (modifiers.ctrl || modifiers.shift))
+            || ((modifiers.alt || modifiers.shift) && !keys[..4].contains(&key))
+        {
+            return;
+        }
+        ctx.input_mut(|i| repeating(i, modifiers, key));
         ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
         let direction = match key {
             Key::ArrowLeft => vec2(-1., 0.),

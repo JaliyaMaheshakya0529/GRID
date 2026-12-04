@@ -5,6 +5,11 @@ use eframe::egui::{
 };
 
 pub fn apply(theme: Theme, ctx: &egui::Context) {
+    let mode = match theme.mode {
+        crate::theme::Mode::Dark => egui::Theme::Dark,
+        crate::theme::Mode::Light => egui::Theme::Light,
+    };
+    ctx.set_theme(mode);
     let mut fonts = egui::FontDefinitions::default();
     if let Some(windows) = std::env::var_os("WINDIR") {
         for (alias, name) in [
@@ -55,7 +60,10 @@ pub fn apply(theme: Theme, ctx: &egui::Context) {
     style.spacing.item_spacing = Vec2::splat(theme.gap);
     style.spacing.button_padding = vec2(11.0, 4.0);
     style.spacing.interact_size.y = 30.0;
-    let mut visuals = egui::Visuals::dark();
+    let mut visuals = match mode {
+        egui::Theme::Dark => egui::Visuals::dark(),
+        egui::Theme::Light => egui::Visuals::light(),
+    };
     visuals.panel_fill = theme.background;
     visuals.window_fill = theme.panel;
     visuals.extreme_bg_color = theme.input;
@@ -135,6 +143,8 @@ pub enum Icon {
     More,
     Open,
     Hide,
+    Eye,
+    EyeOff,
     Trash,
     Close,
     Minimize,
@@ -170,26 +180,6 @@ pub fn paint_chrome_button(
     selected: bool,
     enabled: bool,
 ) {
-    paint_chrome_button_with_radius(
-        ui,
-        theme,
-        icon,
-        response,
-        selected,
-        enabled,
-        (theme.button_radius.round() as u8).into(),
-    );
-}
-
-pub fn paint_chrome_button_with_radius(
-    ui: &egui::Ui,
-    theme: Theme,
-    icon: Icon,
-    response: &egui::Response,
-    selected: bool,
-    enabled: bool,
-    corner_radius: egui::CornerRadius,
-) {
     let rect = response.rect;
     let active = ease(ui.ctx(), response.id.with("selected"), selected);
     let hover = ease(
@@ -201,7 +191,7 @@ pub fn paint_chrome_button_with_radius(
         .hover
         .gamma_multiply(hover)
         .lerp_to_gamma(theme.project_selection, active);
-    ui.painter().rect_filled(rect, corner_radius, fill);
+    ui.painter().rect_filled(rect, theme.button_radius, fill);
     let color = match (selected || response.hovered(), enabled) {
         (_, false) => theme.muted.gamma_multiply(0.48),
         (true, true) => theme.text,
@@ -277,6 +267,26 @@ pub fn chrome_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color
         Icon::Hide => {
             painter.circle_stroke(center, 6.5 * scale, stroke);
             line(&[(-2.5, 0.0), (2.5, 0.0)]);
+        }
+        Icon::Eye | Icon::EyeOff => {
+            for y in [-7.0, 7.0] {
+                painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    [
+                        point((-8.0, 0.0)),
+                        point((-3.0, y)),
+                        point((3.0, y)),
+                        point((8.0, 0.0)),
+                    ],
+                    false,
+                    Color32::TRANSPARENT,
+                    stroke,
+                ));
+            }
+            if matches!(icon, Icon::EyeOff) {
+                line(&[(-7.0, 7.0), (7.0, -7.0)]);
+            } else {
+                painter.circle_stroke(center, 2.4 * scale, stroke);
+            }
         }
         Icon::Trash => {
             line(&[(-7.0, -4.0), (7.0, -4.0)]);
@@ -370,20 +380,35 @@ pub fn dialog_frame(theme: Theme) -> egui::Frame {
     floating_frame(theme).inner_margin(egui::Margin::same(18))
 }
 
-pub fn dialog_heading(ui: &mut egui::Ui, theme: Theme, title: &str, icon: Icon) {
-    ui.horizontal(|ui| {
-        let (badge, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
-        let color = if matches!(icon, Icon::Trash) {
-            theme.danger
-        } else {
-            theme.accent
-        };
-        ui.painter()
-            .rect_filled(badge, 9, theme.card.lerp_to_gamma(color, 0.14));
-        chrome_icon(ui.painter(), badge, icon, color);
-        ui.label(heading(theme, title, 22.0));
-    });
-    ui.add_space(5.0);
+pub fn dialog_header(
+    ui: &mut egui::Ui,
+    theme: Theme,
+    title: &str,
+    close_label: &str,
+    close_enabled: bool,
+) -> egui::Response {
+    let size = 34.0;
+    let close = ui
+        .allocate_ui_with_layout(
+            vec2(ui.available_width(), size),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let title_width =
+                    (ui.available_width() - size - ui.spacing().item_spacing.x).max(0.);
+                ui.allocate_ui_with_layout(
+                    vec2(title_width, size),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(title_width);
+                        ui.add(egui::Label::new(heading(theme, title, 22.0)).truncate());
+                    },
+                );
+                chrome_button(ui, theme, Icon::Close, close_label, false, close_enabled)
+            },
+        )
+        .inner;
+    ui.add_space(4.0);
+    close
 }
 
 pub fn menu_style(style: &mut egui::Style) {
@@ -421,7 +446,7 @@ pub fn context_menu<T>(response: &egui::Response, contents: impl FnOnce(&mut egu
     let id = popup.get_id();
     let keyboard = egui::Id::new("keyboard-item-menu");
     if response.has_focus()
-        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))
+        && ctx.input_mut(|i| crate::keyboard::shortcut(i, egui::Modifiers::SHIFT, egui::Key::F10))
     {
         egui::Popup::open_id(ctx, id);
         ctx.data_mut(|d| d.insert_temp(keyboard, id));

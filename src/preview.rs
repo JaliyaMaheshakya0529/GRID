@@ -239,7 +239,85 @@ pub(super) fn render_svg(bytes: &[u8], resolution: u32) -> Option<DynamicImage> 
     Some(RgbaImage::from_raw(width, height, pixels)?.into())
 }
 
+const PDF_LIMIT: u32 = 8 << 20;
+
+// Some Windows PDF providers hang during process teardown. Keep that runtime
+// out of Grid, and frame the bitmap so reading it never depends on pipe EOF.
 fn pdf(path: &Path, resolution: u32) -> Option<DynamicImage> {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+    let mut command = Command::new(std::env::current_exe().ok()?);
+    command
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .env("GRID_PDF_PATH", path)
+        .env("GRID_PDF_SIZE", resolution.to_string())
+        .stdin(Stdio::null());
+    #[cfg(not(test))]
+    command
+        .arg("--grid-pdf-helper")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // The test harness owns main and writes its progress to stdout.
+    #[cfg(test)]
+    command
+        .args(["--exact", "preview::pdf_first_page"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().ok()?;
+    #[cfg(not(test))]
+    let mut pipe = child.stdout.take()?;
+    #[cfg(test)]
+    let mut pipe = child.stderr.take()?;
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::Builder::new().spawn(move || {
+        let mut header = [0; 4];
+        if pipe.read_exact(&mut header).is_ok() {
+            let size = u32::from_le_bytes(header);
+            if (1..=PDF_LIMIT).contains(&size) {
+                let mut bytes = vec![0; size as usize];
+                if pipe.read_exact(&mut bytes).is_ok() {
+                    let _ = tx.send(bytes);
+                }
+            }
+        }
+    });
+    let bytes = rx.recv_timeout(Duration::from_secs(15)).ok();
+    // The read-only helper has released its document before sending the bitmap.
+    // Reap it even if it failed, timed out, or got stuck exiting.
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Ok(reader) = reader {
+        let _ = reader.join();
+    }
+    decode(
+        image::ImageReader::new(std::io::Cursor::new(bytes?))
+            .with_guessed_format()
+            .ok()?,
+        2048,
+    )
+}
+
+pub(super) fn pdf_helper(mut output: impl std::io::Write) {
+    let bytes = std::env::var_os("GRID_PDF_PATH")
+        .and_then(|path| {
+            let size = std::env::var("GRID_PDF_SIZE").ok()?.parse::<u32>().ok()?;
+            pdf_bitmap(Path::new(&path), size.clamp(1, 1024))
+        })
+        .unwrap_or_default();
+    if output
+        .write_all(&(bytes.len() as u32).to_le_bytes())
+        .is_ok()
+    {
+        let _ = output.write_all(&bytes);
+        let _ = output.flush();
+    }
+}
+
+fn pdf_bitmap(path: &Path, resolution: u32) -> Option<Vec<u8>> {
     use windows::{
         Data::Pdf::*,
         Foundation::IAsyncOperation,
@@ -279,7 +357,7 @@ fn pdf(path: &Path, resolution: u32) -> Option<DynamicImage> {
     rendered.ok()?;
     page.Close().ok()?;
     let len = stream.Size().ok()?;
-    if len > 8 << 20 {
+    if len > u64::from(PDF_LIMIT) {
         return None;
     }
     let len = len as u32;
@@ -292,7 +370,7 @@ fn pdf(path: &Path, resolution: u32) -> Option<DynamicImage> {
     reader.ReadBytes(&mut bytes).ok()?;
     let _ = reader.Close();
     let _ = stream.Close();
-    image::load_from_memory(&bytes).ok()
+    Some(bytes)
 }
 
 fn shell(path: &Path, resolution: u32) -> Option<DynamicImage> {
@@ -559,7 +637,6 @@ pub fn render(path: &Path, width: u32, height: u32) -> Option<RgbaImage> {
     let office = super::office_thumbnail::supported(&extension);
     let image = if styled {
         super::text_thumbnail::render(path, extension == "md", resolution)
-            .or_else(|| text_page(path, &extension, resolution))
     } else if source_text(path, &extension) {
         text_page(path, &extension, resolution)
     } else {
@@ -895,6 +972,10 @@ fn shell_extracts_a_fresh_thumbnail_after_an_overwrite() {
 
 #[test]
 fn pdf_first_page() {
+    if std::env::var_os("GRID_PDF_PATH").is_some() {
+        pdf_helper(std::io::stderr().lock());
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.pdf");
     let mut pdf_data = String::from("%PDF-1.4\n");
@@ -919,5 +1000,6 @@ fn pdf_first_page() {
         "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{start}\n%%EOF"
     ));
     std::fs::write(&path, pdf_data).unwrap();
+    assert!(pdf(&path, 320).is_some());
     assert_eq!(render(&path, 320, 200).unwrap().dimensions(), (100, 200));
 }

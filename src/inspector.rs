@@ -149,47 +149,14 @@ impl Grid {
         let relative = card.path.clone();
         let path = active.project.root.join(&relative);
         let present = card.present;
-        let close = ui
-            .horizontal(|ui| {
-                let (icon, _) = ui.allocate_exact_size(vec2(24.0, 30.0), egui::Sense::hover());
-                if let Some(texture) = self
-                    .app_accents
-                    .icon(ui.ctx(), &super::storage::extension(&path))
-                {
-                    ui.painter().image(
-                        texture.id(),
-                        egui::Rect::from_center_size(icon.center(), vec2(22., 22.)),
-                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                        egui::Color32::WHITE,
-                    );
-                } else {
-                    design::chrome_icon(ui.painter(), icon, design::Icon::File, theme.accent);
-                }
-                ui.add_sized(
-                    [(ui.available_width() - 42.0).max(30.0), 30.0],
-                    egui::Label::new(design::heading(theme, card.name(), 16.0))
-                        .halign(egui::Align::Min)
-                        .truncate(),
-                )
-                .on_hover_text(path.display().to_string());
-                let collapse = design::chrome_button(
-                    ui,
-                    theme,
-                    design::Icon::Close,
-                    "Collapse file details",
-                    false,
-                    true,
-                );
-                let key = egui::Id::new("focus-details");
-                if ui.is_enabled() && ui.ctx().data(|d| d.get_temp::<u64>(key)) == Some(id) {
-                    ui.ctx().data_mut(|d| d.remove::<u64>(key));
-                    collapse.request_focus();
-                    collapse.scroll_to_me(None);
-                }
-                collapse.clicked()
-            })
-            .inner;
-        if close {
+        let close = design::dialog_header(ui, theme, &card.name(), "Collapse file details", true);
+        let key = egui::Id::new("focus-details");
+        if ui.is_enabled() && ui.ctx().data(|d| d.get_temp::<u64>(key)) == Some(id) {
+            ui.ctx().data_mut(|d| d.remove::<u64>(key));
+            close.request_focus();
+            close.scroll_to_me(None);
+        }
+        if close.clicked() {
             active.inspector.minimize();
             ui.ctx().request_repaint();
         }

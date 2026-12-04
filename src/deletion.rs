@@ -151,8 +151,7 @@ impl Grid {
             } else {
                 format!("Remove {kind} from GRID?")
             };
-            let icon = if state.recycle { design::Icon::Trash } else { design::Icon::Hide };
-            design::dialog_heading(ui, theme, &title, icon);
+            let close = design::dialog_header(ui, theme, &title, "Close confirmation", !busy);
             egui::Frame::new().fill(theme.card).corner_radius(8)
                 .inner_margin(egui::Margin::same(9))
                 .show(ui, |ui| {
@@ -203,7 +202,7 @@ impl Grid {
                 };
                 let confirm = ui.add_enabled(!importing, button).clicked();
                 let cancel = ui.button("Cancel").clicked();
-                (confirm, cancel)
+                (confirm, cancel || close.clicked())
             })
             .inner
         });

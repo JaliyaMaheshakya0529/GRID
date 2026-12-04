@@ -13,6 +13,7 @@ mod motion;
 mod office_thumbnail;
 mod option_search;
 mod photoshop_preview;
+mod preferences;
 mod preview;
 mod preview_page;
 mod quick_preview;
@@ -50,6 +51,10 @@ type ImportResult = (
 
 fn main() -> eframe::Result {
     if let Some(argument) = std::env::args_os().nth(1) {
+        if argument == "--grid-pdf-helper" {
+            preview::pdf_helper(std::io::stdout().lock());
+            return Ok(());
+        }
         if argument == "--grid-recycle-helper" {
             match std::env::args_os()
                 .nth(2)
@@ -416,10 +421,16 @@ struct ExportDrag {
     moved: bool,
 }
 
-fn export_footer(bounds: Rect, canvas: Rect, zoom: f32) -> Rect {
+fn export_handle(bounds: Rect, canvas: Rect, zoom: f32, titles_only: bool) -> Rect {
     let hit = bounds
         .expand((10.0 * zoom).clamp(2.0, 8.0))
         .intersect(canvas);
+    if titles_only {
+        return Rect::from_min_max(
+            pos2((bounds.right() - 35.0 * zoom).max(hit.left()), hit.top()),
+            hit.max,
+        );
+    }
     Rect::from_min_max(
         pos2(hit.left(), (bounds.bottom() - 42.0 * zoom).max(hit.top())),
         hit.max,
@@ -460,14 +471,14 @@ struct Grid {
     data: PathBuf,
     theme: Theme,
     logo: egui::TextureHandle,
-    theme_path: PathBuf,
-    theme_error: Option<String>,
+    preferences: Option<preferences::Preferences>,
     settings: Settings,
     active: Option<Active>,
     sidebar: bool,
     projects_hover: bool,
     cutter: connections::Cutter,
     preview_editor: Option<quick_preview::Editor>,
+    preview_loading: Option<(PathBuf, Instant)>,
     sidebar_width: Option<f32>,
     project_query: String,
     back_projects: Vec<Option<String>>,
@@ -523,16 +534,7 @@ impl Grid {
         }
         settings.migrate_projects();
         settings.version = PROJECT_FILE_VERSION;
-        let theme_path = std::env::current_dir()
-            .ok()
-            .map(|dir| dir.join("theme.css"))
-            .filter(|path| path.is_file())
-            .unwrap_or_else(|| data.join("theme.css"));
-        let (theme, theme_error) = match Theme::load(&theme_path) {
-            Ok(theme) => (theme, None),
-            Err(error) => (Theme::default(), Some(error)),
-        };
-        ctx.set_theme(egui::Theme::Dark);
+        let theme = Theme::new(settings.appearance);
         design::apply(theme, ctx);
         let icon = design::app_icon(theme);
         let logo = ctx.load_texture(
@@ -547,14 +549,14 @@ impl Grid {
             data,
             theme,
             logo,
-            theme_path,
-            theme_error,
+            preferences: None,
             settings,
             active: None,
             sidebar: true,
             projects_hover: false,
             cutter: Default::default(),
             preview_editor: None,
+            preview_loading: None,
             sidebar_width: None,
             project_query: String::new(),
             back_projects: Vec::new(),
@@ -593,57 +595,16 @@ impl Grid {
         Ok(grid)
     }
 
-    fn theme_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Theme", |ui| {
-            if ui.button("Open theme.css").clicked() {
-                self.theme_error = self.open_theme().err();
-                if self.theme_error.is_none() {
-                    ui.close();
-                }
-            }
-            if ui.button("Reload theme").clicked() {
-                self.theme_error = self.reload_theme(ui.ctx()).err();
-                if self.theme_error.is_none() {
-                    ui.close();
-                }
-            }
-            if let Some(error) = &self.theme_error {
-                ui.colored_label(self.theme.danger, error);
-            }
-        });
-    }
-
-    fn reload_theme(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        let theme = Theme::load(&self.theme_path)?;
-        self.theme = theme;
-        design::apply(theme, ctx);
-        let icon = design::app_icon(theme);
+    fn set_appearance(&mut self, mode: theme::Mode, ctx: &egui::Context) {
+        self.settings.appearance = mode;
+        self.theme = Theme::new(mode);
+        design::apply(self.theme, ctx);
+        let icon = design::app_icon(self.theme);
         self.logo
             .set(egui::ColorImage::from(&icon), egui::TextureOptions::LINEAR);
         ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon.into())));
-        Ok(())
-    }
-
-    fn open_theme(&self) -> Result<(), String> {
-        let create = || -> std::io::Result<()> {
-            use std::io::Write;
-            fs::create_dir_all(self.theme_path.parent().expect("theme has a directory"))?;
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&self.theme_path)
-            {
-                Ok(mut file) => file.write_all(theme::STYLESHEET.as_bytes()),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-                Err(error) => Err(error),
-            }
-        };
-        create().map_err(|error| format!("Could not create theme.css: {error}"))?;
-        std::process::Command::new("notepad.exe")
-            .arg(&self.theme_path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| format!("Could not open theme.css: {error}"))
+        self.save_settings();
+        ctx.request_repaint();
     }
 
     fn save_settings(&mut self) {
@@ -1112,7 +1073,7 @@ impl Grid {
                         if hit.hovered() {
                             self.hovered_file = Some(card.id);
                         }
-                        self.app_accents.get(&path)
+                        theme.file_color(self.app_accents.get(&path))
                     } else {
                         theme.muted
                     };
@@ -1189,7 +1150,7 @@ impl Grid {
                     if !focus
                         && (hit.double_clicked() || keyboard::enter(&hit))
                         && card.present
-                        && !ui.input(|input| input.modifiers.ctrl)
+                        && !keyboard::toggle_selection(ui.ctx())
                     {
                         open = Some(active.project.root.join(&card.path));
                     }
@@ -1204,7 +1165,7 @@ impl Grid {
             self.deletion = deletion;
         }
         if let Some(id) = selected {
-            self.select_card(id, focus, !focus && ui.input(|input| input.modifiers.ctrl));
+            self.select_card(id, focus, !focus && keyboard::toggle_selection(ui.ctx()));
         }
         if let Some(path) = open {
             if let Err(error) = open_file(&path) {
@@ -1246,25 +1207,29 @@ impl Grid {
         if active.selected().is_some() && !active.inspector.hidden {
             working_view.max.x -= inspector::width(rect) + 2.0 * inspector::GUTTER;
         }
-        let zoom_controls =
-            Rect::from_min_size(rect.right_bottom() - vec2(204.0, 54.0), vec2(188.0, 38.0));
+        let mut titles_only = self.settings.canvas_titles_only;
         let mut scale = 1.0;
         let mut fit = false;
         if canvas_shortcuts {
             ctx.input_mut(|i| {
-                if i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
-                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
+                if [egui::Modifiers::NONE, egui::Modifiers::SHIFT]
+                    .into_iter()
+                    .any(|mods| {
+                        keyboard::repeating(i, mods, egui::Key::Plus)
+                            || keyboard::repeating(i, mods, egui::Key::Equals)
+                    })
                 {
                     scale = 1.25;
-                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Minus) {
+                } else if keyboard::repeating(i, egui::Modifiers::NONE, egui::Key::Minus) {
                     scale = 0.8;
                 }
-                fit = i.consume_key(egui::Modifiers::NONE, egui::Key::Num0);
+                fit = keyboard::shortcut(i, egui::Modifiers::NONE, egui::Key::Num0);
             });
         }
         egui::Area::new(egui::Id::new("zoom_controls"))
             .order(egui::Order::Foreground)
-            .fixed_pos(zoom_controls.min)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(rect.right_bottom() - vec2(16.0, 16.0))
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(theme.panel)
@@ -1292,14 +1257,46 @@ impl Grid {
                             {
                                 fit = true;
                             }
+                            ui.separator();
+                            let (_, bounds) = ui.allocate_space(vec2(30.0, 28.0));
+                            let visibility = ui.interact(
+                                bounds,
+                                egui::Id::new("canvas-thumbnail-visibility"),
+                                Sense::click(),
+                            );
+                            if visibility.clicked() {
+                                titles_only = !titles_only;
+                            }
+                            let (icon, label) = if titles_only {
+                                (design::Icon::EyeOff, "Show canvas thumbnails")
+                            } else {
+                                (design::Icon::Eye, "Hide canvas thumbnails")
+                            };
+                            visibility.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+                            });
+                            design::paint_chrome_button(
+                                ui,
+                                theme,
+                                icon,
+                                &visibility,
+                                titles_only,
+                                true,
+                            );
+                            visibility.on_hover_text(label);
                         });
                     });
             });
+        let card_size = if titles_only {
+            vec2(CARD_SIZE.x, 38.0)
+        } else {
+            CARD_SIZE
+        };
         let mut target_pan = pan;
         let mut target_zoom = zoom;
         if let Some(index) = focus {
             let point = Vec2::from(active.layout.cards[index].point);
-            target_pan = working_view.center() - rect.min - (point + CARD_SIZE / 2.0) * zoom;
+            target_pan = working_view.center() - rect.min - (point + card_size / 2.0) * zoom;
         }
         if fit && !active.layout.cards.is_empty() {
             let bounds = active
@@ -1309,7 +1306,7 @@ impl Grid {
                 .fold(Rect::NOTHING, |bounds, card| {
                     bounds.union(Rect::from_min_size(
                         pos2(card.point[0], card.point[1]),
-                        CARD_SIZE,
+                        card_size,
                     ))
                 });
             let usable = (rect.size() - vec2(72.0, 100.0)).max(Vec2::splat(1.0));
@@ -1431,7 +1428,9 @@ impl Grid {
                     _ => (press, release),
                 })
         });
-        let can_export = self.export_handoff.is_none()
+        let can_export = self.preferences.is_none()
+            && self.quick_preview.is_none()
+            && self.export_handoff.is_none()
             && self.deletion.is_none()
             && self.new_project.is_none()
             && self.option_search.is_none()
@@ -1439,22 +1438,26 @@ impl Grid {
         if can_export && self.export_drag.is_none() && zoom >= 0.46 {
             if let Some(press) = press.filter(|&point| unobstructed(point)) {
                 let hit = active.layout.cards.iter().rev().find_map(|card| {
-                    let bounds = Rect::from_min_size(screen(card.point), CARD_SIZE * zoom);
+                    let bounds = Rect::from_min_size(screen(card.point), card_size * zoom);
                     let hit = bounds.expand((10.0 * zoom).clamp(2.0, 8.0)).intersect(rect);
                     hit.contains(press).then_some((card, bounds))
                 });
                 if let Some((card, bounds)) = hit {
-                    if card.present && export_footer(bounds, rect, zoom).contains(press) {
+                    if card.present
+                        && export_handle(bounds, rect, zoom, titles_only).contains(press)
+                    {
                         self.export_drag = Some(ExportDrag {
                             card: card.id,
                             press,
                             grab_offset: press - bounds.min,
                             moved: false,
                         });
-                        self.thumbnails.visible(
-                            active.project.root.join(&card.path),
-                            ThumbnailSize::Detailed,
-                        );
+                        if !titles_only {
+                            self.thumbnails.visible(
+                                active.project.root.join(&card.path),
+                                ThumbnailSize::Detailed,
+                            );
+                        }
                     }
                 }
             }
@@ -1553,7 +1556,7 @@ impl Grid {
                 },
                 |(_, point)| point,
             );
-            Rect::from_min_size(position, CARD_SIZE * zoom)
+            Rect::from_min_size(position, card_size * zoom)
         };
         let mut visible: Vec<_> = active
             .layout
@@ -1576,7 +1579,8 @@ impl Grid {
             }
         }
         let shift = ctx.input(|input| input.modifiers.shift);
-        let gestures_enabled = self.deletion.is_none()
+        let gestures_enabled = self.preferences.is_none()
+            && self.deletion.is_none()
             && self.new_project.is_none()
             && self.option_search.is_none()
             && !self.search
@@ -1764,10 +1768,11 @@ impl Grid {
             let card_hit = Rect::from_min_size(screen(card.point), card_rect.size())
                 .expand(grab_padding)
                 .intersect(rect);
-            let export_handle = export_footer(
+            let export_handle = export_handle(
                 Rect::from_min_size(screen(card.point), card_rect.size()),
                 rect,
                 zoom,
+                titles_only,
             );
             let response = ui.interact(
                 card_hit,
@@ -1797,7 +1802,7 @@ impl Grid {
                         Sense::CLICK | Sense::DRAG,
                     )
                     .on_hover_cursor(egui::CursorIcon::Grab)
-                    .on_hover_text_at_pointer("Drag this footer into another app")
+                    .on_hover_text_at_pointer("Drag into another app")
                 });
             let handle_hovered = export.as_ref().is_some_and(egui::Response::hovered);
             let interaction = if let Some(export) = export {
@@ -1846,17 +1851,16 @@ impl Grid {
             }
             if (interaction.double_clicked() || keyboard::enter(&response))
                 && card.present
-                && !ctx.input(|i| i.modifiers.ctrl)
+                && !keyboard::toggle_selection(ctx)
             {
                 open = Some(path.clone());
             }
             let moving_card = exporting || response.dragged_by(egui::PointerButton::Primary);
-            let ext = storage::extension(&card.path);
             let tint = if card.present {
                 if interaction.hovered() {
                     self.hovered_file = Some(card.id);
                 }
-                self.app_accents.get(&path)
+                theme.file_color(self.app_accents.get(&path))
             } else {
                 theme.muted
             };
@@ -1882,6 +1886,45 @@ impl Grid {
             );
             let highlight = theme.card.lerp_to_gamma(theme.card_hover, hover);
             painter.rect_filled(card_rect, (10. * zoom).clamp(2., 10.), highlight);
+            if titles_only {
+                let padding = 10.0 * zoom;
+                let show_handle = card.present && can_draw_detail;
+                let title = design::fit_line(
+                    &painter,
+                    &card.name(),
+                    design::display_font((14.0 * zoom).max(8.0)),
+                    theme.text,
+                    card_rect.width()
+                        - 2.0 * padding
+                        - if show_handle { handle.width() } else { 0.0 },
+                );
+                if title.size().y <= card_rect.height() {
+                    painter.galley(
+                        card_rect.left_center() + vec2(padding, -title.size().y / 2.0),
+                        title,
+                        theme.text,
+                    );
+                }
+                if show_handle && interaction.hovered() {
+                    design::external_arrow(
+                        &painter,
+                        handle.center(),
+                        14.0 * zoom,
+                        if handle_hovered {
+                            theme.accent
+                        } else {
+                            theme.muted
+                        },
+                    );
+                }
+                painter.rect_stroke(
+                    card_rect,
+                    (10.0 * zoom).clamp(2.0, 10.0),
+                    Stroke::new(1.0 + 0.5 * selection, border),
+                    egui::StrokeKind::Inside,
+                );
+                continue;
+            }
             let detail = ((zoom - 0.32) / 0.14).clamp(0., 1.);
             let inset = (5. * zoom).max(1.);
             let preview = Rect::from_min_max(
@@ -1965,6 +2008,7 @@ impl Grid {
                 );
                 continue;
             }
+            let ext = storage::extension(&card.path);
             if card.present {
                 if let Some(icon) = self.app_accents.icon(ctx, &ext) {
                     let icon_rect = Rect::from_min_size(
@@ -2059,7 +2103,7 @@ impl Grid {
             let position = if active.layout.cards.is_empty() {
                 vec2(32.0, 32.0)
             } else {
-                (rect.center() - origin) / zoom - CARD_SIZE / 2.0
+                (rect.center() - origin) / zoom - card_size / 2.0
             };
             let paths = std::mem::take(&mut self.picker_import);
             let copy = std::mem::take(&mut self.paste_import);
@@ -2095,7 +2139,7 @@ impl Grid {
             }
         }
         if let Some(id) = click {
-            self.select_card(id, false, ctx.input(|i| i.modifiers.ctrl))
+            self.select_card(id, false, keyboard::toggle_selection(ctx))
         }
         if let Some(path) = open {
             if let Err(error) = open_file(&path) {
@@ -2108,28 +2152,28 @@ impl Grid {
         if import_clicked {
             self.pick_files_to_import();
         }
+        if titles_only != self.settings.canvas_titles_only {
+            self.settings.canvas_titles_only = titles_only;
+            self.save_settings();
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
         if self.search {
-            let mut open = true;
-            egui::Window::new("Find a file")
-                .fade_in(false)
-                .fade_out(false)
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 70.0])
-                .default_width(470.0)
+            let dialog = egui::Modal::new(egui::Id::new("find-file"))
+                .frame(design::dialog_frame(theme))
                 .show(ctx, |ui| {
+                    ui.set_width((ctx.content_rect().width() - 56.0).clamp(180.0, 470.0));
+                    let close =
+                        design::dialog_header(ui, theme, "Find a file", "Close file search", true);
                     let field = design::text_field(
                         ui,
                         theme,
                         &mut self.file_query,
                         "Filename, extension, or path",
                     );
-                    if std::mem::take(&mut self.focus_search) {
+                    if ui.is_visible() && std::mem::take(&mut self.focus_search) {
                         field.request_focus()
                     }
                     if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
@@ -2151,11 +2195,9 @@ impl Grid {
                     }
                     ui.add_space(8.0);
                     self.results(ui, true);
+                    close.clicked()
                 });
-            if self.center_on.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                open = false;
-            }
-            self.search = open;
+            self.search = !(dialog.inner || dialog.should_close() || self.center_on.is_some());
         }
         if let Some(mut project) = self.new_project.take() {
             let modal = egui::Modal::new(egui::Id::new("new-project"))
@@ -2163,7 +2205,8 @@ impl Grid {
                 .frame(design::dialog_frame(theme))
                 .show(ctx, |ui| {
                     ui.set_width(390.0);
-                    design::dialog_heading(ui, theme, "New project", design::Icon::NewFolder);
+                    let close =
+                        design::dialog_header(ui, theme, "New project", "Close new project", true);
                     ui.label("Project name");
                     let field =
                         design::text_field(ui, theme, &mut project.name, "Name your project");
@@ -2206,7 +2249,8 @@ impl Grid {
                             || valid
                                 && field.lost_focus()
                                 && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                        (create, ui.button("Cancel").clicked())
+                        let cancel = ui.button("Cancel").clicked();
+                        (create, cancel || close.clicked())
                     })
                     .inner
                 });
@@ -2274,16 +2318,6 @@ impl eframe::App for Grid {
         {
             self.flush();
         }
-        if self.quick_preview.is_none()
-            && self.deletion.is_none()
-            && self.new_project.is_none()
-            && self.option_search.is_none()
-            && self.active.is_some()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::K))
-        {
-            self.search = true;
-            self.focus_search = true;
-        }
         let caption = self.toolbar(ctx);
         self.sidebar(ctx);
         if self.list {
@@ -2343,7 +2377,8 @@ impl eframe::App for Grid {
         self.option_search_dialog(ctx);
         self.delete_dialog(ctx);
         self.show_quick_preview(ctx);
-        keyboard::paint_focus(ctx, theme);
+        self.preferences_dialog(ctx);
+        keyboard::paint_focus(ctx, self.theme);
         self.thumbnails.submit();
         self.surfaces.finish(ctx);
         chrome::window_frame(ctx, self.theme, frame, caption);
@@ -2450,6 +2485,166 @@ fn file_drag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_search_closes_from_header_escape_or_backdrop() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let mut grid = Grid::open(temp.path().to_owned(), &ctx, Instant::now())?;
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let draw = |grid: &mut Grid, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 650.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| grid.dialogs(ctx),
+            )
+        };
+        for dismissal in 0..3 {
+            grid.search = true;
+            grid.focus_search = true;
+            for _ in 0..3 {
+                draw(&mut grid, vec![]);
+            }
+            let panel = draw(&mut grid, vec![])
+                .shapes
+                .into_iter()
+                .flat_map(|shape| match shape.shape {
+                    egui::Shape::Vec(shapes) => shapes,
+                    shape => vec![shape],
+                })
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == grid.theme.panel && rect.rect.width() > 450. =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .expect("file search dialog");
+            if dismissal == 1 {
+                draw(
+                    &mut grid,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            } else {
+                let point = if dismissal == 0 {
+                    panel.right_top() + vec2(-36., 36.)
+                } else {
+                    pos2(10., 10.)
+                };
+                draw(&mut grid, vec![egui::Event::PointerMoved(point)]);
+                for pressed in [true, false] {
+                    draw(
+                        &mut grid,
+                        vec![egui::Event::PointerButton {
+                            pos: point,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
+                }
+            }
+            assert!(
+                !grid.search,
+                "file search stayed open for dismissal {dismissal}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn titles_only_control_hides_canvas_previews_and_saves_the_setting() -> std::io::Result<()> {
+        use eframe::App;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        fs::write(root.join("canvas-fixture.txt"), "example")?;
+        let ctx = egui::Context::default();
+        let mut grid = Grid::open(temp.path().join("data"), &ctx, Instant::now())?;
+        grid.add_project(root, false, &ctx);
+        let active = grid.active.as_mut().unwrap();
+        active.add_file("canvas-fixture.txt".into(), Some([50., 50.]));
+        active.clear_selection();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut time = 0.0;
+        let mut draw = |events, elapsed| {
+            time += elapsed;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 650.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| grid.update(ctx, &mut frame),
+            )
+        };
+        let text_bounds = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+        };
+        for _ in 0..3 {
+            draw(vec![], 0.016);
+        }
+        let thumbnails = draw(vec![], 0.016);
+        let button = ctx
+            .read_response(egui::Id::new("canvas-thumbnail-visibility"))
+            .unwrap()
+            .rect
+            .center();
+        assert!(text_bounds(&thumbnails, "Titles only").is_none());
+        assert!(text_bounds(&thumbnails, "Hide canvas thumbnails").is_none());
+        assert!(text_bounds(&thumbnails, "TXT").is_some());
+
+        let hover = draw(vec![egui::Event::PointerMoved(button)], 0.016);
+        assert!(text_bounds(&hover, "Hide canvas thumbnails").is_none());
+        draw(vec![], 0.6);
+        let tooltip = draw(vec![], 0.016);
+        assert!(text_bounds(&tooltip, "Hide canvas thumbnails").is_some());
+
+        let mut click_toggle = || {
+            for pressed in [true, false] {
+                draw(
+                    vec![egui::Event::PointerButton {
+                        pos: button,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    0.016,
+                );
+            }
+            draw(vec![], 0.016)
+        };
+        let titles = click_toggle();
+        assert!(text_bounds(&titles, "canvas-fixture.txt").is_some());
+        assert!(text_bounds(&titles, "TXT").is_none());
+        let saved: Settings = storage::load(&temp.path().join("data/settings.json"))?;
+        assert!(saved.canvas_titles_only);
+
+        let restored = click_toggle();
+        assert!(text_bounds(&restored, "TXT").is_some());
+        let saved: Settings = storage::load(&temp.path().join("data/settings.json"))?;
+        assert!(!saved.canvas_titles_only);
+        Ok(())
+    }
 
     #[test]
     fn footer_drag_moves_inside_and_hands_off_only_when_held_outside() {

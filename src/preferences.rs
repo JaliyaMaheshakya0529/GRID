@@ -1,0 +1,259 @@
+use crate::{Grid, design, egui, theme::Mode};
+
+pub(super) struct Preferences {
+    filter: String,
+    original_focus: Option<egui::Id>,
+    initial: bool,
+}
+
+#[test]
+fn preferences_uses_more_room_and_fits_when_the_viewport_shrinks() -> std::io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ctx = egui::Context::default();
+    let mut grid = Grid::open(temp.path().to_owned(), &ctx, std::time::Instant::now())?;
+    ctx.style_mut(|style| style.animation_time = 0.0);
+    grid.open_preferences(&ctx);
+    let fill = grid.theme.panel;
+    let mut panel = |size| {
+        let mut draw = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| grid.preferences_dialog(ctx),
+            )
+        };
+        for _ in 0..4 {
+            draw();
+        }
+        let output = draw();
+        output
+            .shapes
+            .into_iter()
+            .flat_map(|shape| match shape.shape {
+                egui::Shape::Vec(shapes) => shapes,
+                shape => vec![shape],
+            })
+            .find_map(|shape| match shape {
+                egui::Shape::Rect(rect) if rect.fill == fill && rect.rect.width() > 300. => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("Preferences panel")
+    };
+
+    let desktop = panel(egui::vec2(1536., 816.));
+    assert!(desktop.width() >= 780. && desktop.height() >= 590.);
+
+    let small = egui::vec2(560., 350.);
+    let compact = panel(small);
+    assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, small).contains_rect(compact));
+    assert!(compact.height() >= 300.);
+    Ok(())
+}
+
+const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Navigation",
+        &[
+            ("Next / previous control", "Tab / Shift+Tab"),
+            ("Activate a control", "Enter / Space"),
+            ("Dismiss or cancel", "Esc"),
+            ("Focus the menu bar", "F10"),
+            ("Preferences", "Ctrl+,"),
+            ("Search commands and projects", "Ctrl+Shift+P"),
+            ("Find a file", "Ctrl+K"),
+            ("Choose the first search result", "Enter"),
+            ("Resize the sidebar", "Ctrl+Alt+Left / Right"),
+            ("Scroll shortcuts", "Page Up / Page Down"),
+            (
+                "Enlarge / shrink the interface",
+                "Ctrl++ or Ctrl+= / Ctrl+-",
+            ),
+            ("Reset interface size", "Ctrl+0"),
+            ("Close Grid", "Alt+F4"),
+        ],
+    ),
+    (
+        "Files and folders",
+        &[
+            ("Open the focused file or folder", "Enter"),
+            ("Preview a file", "Space"),
+            ("Show file details", "F2"),
+            ("Item actions", "Shift+F10"),
+            ("Toggle file selection", "Ctrl+Enter"),
+            ("Select all matching files", "Ctrl+A"),
+            ("Clear selection", "Esc"),
+            ("Copy selected files", "Ctrl+C / Ctrl+Insert"),
+            ("Import copied files", "Ctrl+V / Shift+Insert"),
+            ("Review deletion", "Delete"),
+        ],
+    ),
+    (
+        "Canvas",
+        &[
+            ("Focus the canvas", "F6"),
+            ("Select a nearby card", "Arrow keys"),
+            ("Previous / next card", "Page Up / Page Down"),
+            ("First / last card", "Home / End"),
+            ("Navigate without changing selection", "Ctrl+navigation key"),
+            ("Move card or selection by 10", "Shift+arrow"),
+            ("Move by 1", "Ctrl+Shift+arrow"),
+            ("Pan the canvas", "Alt+arrow"),
+            ("Zoom in / out", "+ or = / −"),
+            ("Fit all cards", "0"),
+            (
+                "Connect selected to focused card",
+                "Ctrl+arrow, then Ctrl+L",
+            ),
+            ("Edit or remove connections", "F2, then Tab"),
+        ],
+    ),
+    (
+        "Text editing",
+        &[
+            ("Save edits in Quick Preview", "Ctrl+S"),
+            ("Select all text", "Ctrl+A"),
+            ("Copy / cut / paste", "Ctrl+C / Ctrl+X / Ctrl+V"),
+            (
+                "Copy / cut / paste (alternate)",
+                "Ctrl+Insert / Shift+Delete / Shift+Insert",
+            ),
+            ("Undo / redo", "Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z"),
+            ("Move by word", "Ctrl+Left / Right"),
+            ("Start / end of line", "Home / End"),
+            ("Start / end of text", "Ctrl+Home / End"),
+            ("Extend selection", "Shift+navigation key"),
+            ("Delete a word", "Ctrl+Backspace / Delete"),
+            ("Delete previous character / word", "Ctrl+H / Ctrl+W"),
+            ("Delete to start of paragraph", "Ctrl+U"),
+        ],
+    ),
+];
+
+impl Grid {
+    pub(super) fn open_preferences(&mut self, ctx: &egui::Context) {
+        self.preferences = Some(Preferences {
+            filter: String::new(),
+            original_focus: ctx.memory(|m| m.focused()),
+            initial: true,
+        });
+    }
+
+    pub(super) fn preferences_dialog(&mut self, ctx: &egui::Context) {
+        let Some(state) = &mut self.preferences else {
+            return;
+        };
+        let theme = self.theme;
+        let mut mode = theme.mode;
+        let viewport = ctx.content_rect().size();
+        let frame = design::dialog_frame(theme);
+        let content_size = (viewport - egui::vec2(40., 40.) - frame.total_margin().sum())
+            .min(egui::vec2(752., 558.));
+        let id = egui::Id::new("preferences");
+        let dialog = egui::Modal::new(id)
+            .area(
+                egui::Modal::default_area(id)
+                    .default_size(content_size + frame.total_margin().sum()),
+            )
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(content_size.x.max(180.));
+                let top = ui.next_widget_position().y;
+                let close =
+                    design::dialog_header(ui, theme, "Preferences", "Close preferences", true);
+                let initial = state.initial;
+                ui.horizontal(|ui| {
+                    ui.strong("Appearance");
+                    let dark = ui.selectable_value(&mut mode, Mode::Dark, "Dark");
+                    let light = ui.selectable_value(&mut mode, Mode::Light, "Light");
+                    if state.initial && ui.is_visible() {
+                        state.initial = false;
+                        if mode == Mode::Dark {
+                            dark.request_focus();
+                        } else {
+                            light.request_focus();
+                        }
+                    }
+                });
+                ui.separator();
+                ui.label(design::heading(theme, "Keyboard shortcuts", 17.));
+                let filter =
+                    design::text_field(ui, theme, &mut state.filter, "Filter by action or key");
+                ui.add_space(4.);
+                let height = (content_size.y - (ui.next_widget_position().y - top)).max(36.);
+                let page = ctx.input_mut(|i| {
+                    if crate::keyboard::repeating(i, egui::Modifiers::NONE, egui::Key::PageDown) {
+                        -height
+                    } else if crate::keyboard::repeating(
+                        i,
+                        egui::Modifiers::NONE,
+                        egui::Key::PageUp,
+                    ) {
+                        height
+                    } else {
+                        0.
+                    }
+                });
+                let query = state.filter.trim().to_lowercase();
+                let mut scroll = egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .auto_shrink([false, false]);
+                if filter.changed() || initial {
+                    scroll = scroll.vertical_scroll_offset(0.);
+                }
+                ui.spacing_mut().scroll.floating = false;
+                scroll.show(ui, |ui| {
+                    if page != 0. {
+                        ui.scroll_with_delta(egui::vec2(0., page));
+                    }
+                    let mut found = false;
+                    for &(group, rows) in SHORTCUTS {
+                        let mut first = true;
+                        for &(action, keys) in rows {
+                            if !query.is_empty()
+                                && !format!("{group} {action} {keys}")
+                                    .to_lowercase()
+                                    .contains(&query)
+                            {
+                                continue;
+                            }
+                            if first {
+                                if found {
+                                    ui.separator();
+                                }
+                                ui.strong(group);
+                                first = false;
+                                found = true;
+                            }
+                            ui.columns(2, |cols| {
+                                cols[0].add(egui::Label::new(action).wrap());
+                                cols[1].add(
+                                    egui::Label::new(
+                                        egui::RichText::new(keys).monospace().color(theme.focus),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                    }
+                    if !found {
+                        ui.label("No matching shortcuts");
+                    }
+                });
+                close.clicked()
+            });
+        if dialog.inner || dialog.should_close() {
+            if let Some(origin) = state.original_focus {
+                ctx.memory_mut(|m| m.request_focus(origin));
+            }
+            self.preferences = None;
+        }
+        if mode != theme.mode {
+            self.set_appearance(mode, ctx);
+        }
+    }
+}
