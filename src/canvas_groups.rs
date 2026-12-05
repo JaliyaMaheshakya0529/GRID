@@ -15,7 +15,7 @@ impl Active {
         let Some(dragged) = ui.ctx().dragged_id() else {
             return;
         };
-        let Some((_, group)) = self
+        let Some((index, _)) = self
             .layout
             .folders
             .iter()
@@ -28,7 +28,8 @@ impl Active {
         if delta == Vec2::ZERO {
             return;
         }
-        for id in &group.members {
+        self.start_move();
+        for id in &self.layout.folders[index].members {
             if let Some(&index) = self.by_id.get(id) {
                 let card = &mut self.layout.cards[index];
                 card.point = (Vec2::from(card.point) + delta).into();
@@ -45,6 +46,7 @@ impl Active {
         if members.is_empty() {
             return;
         }
+        let before = self.layout.folders.clone();
         for group in &mut self.layout.folders {
             group.members.retain(|id| !members.contains(id));
         }
@@ -60,6 +62,7 @@ impl Active {
             expanded: true,
             members,
         });
+        self.history.groups(&before, &self.layout.folders);
         self.mark_edited(ctx);
     }
 
@@ -154,6 +157,7 @@ impl Active {
         bounds: &[GroupBounds],
         zoom: f32,
         theme: Theme,
+        reserved_drag: bool,
     ) {
         let mut changed = false;
         let mut remove = None;
@@ -183,14 +187,14 @@ impl Active {
                     format!("{action}: {}", group.name),
                 )
             });
-            if disclosure.clicked() {
+            if !reserved_drag && disclosure.clicked() {
                 group.expanded = !group.expanded;
                 if !group.expanded {
                     self.selection.retain(|id| !group.members.contains(id));
                 }
                 changed = true;
             }
-            if handle.double_clicked() {
+            if !reserved_drag && handle.double_clicked() {
                 self.rename_group = Some((index, group.name.clone(), true));
             }
             design::context_menu(&handle, |ui| {
@@ -267,7 +271,9 @@ impl Active {
         }
 
         if let Some(index) = remove {
+            let before = self.layout.folders.clone();
             self.layout.folders.remove(index);
+            self.history.groups(&before, &self.layout.folders);
             changed = true;
         }
         if changed {
@@ -323,8 +329,10 @@ impl super::Grid {
                 .inner
             });
         if modal.inner {
+            let before = active.layout.folders.clone();
             if let Some(group) = active.layout.folders.get_mut(index) {
                 group.name = name.trim().into();
+                active.history.groups(&before, &active.layout.folders);
                 active.mark_edited(ctx);
             }
         } else if !modal.should_close() {

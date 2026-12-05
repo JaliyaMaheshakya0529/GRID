@@ -8,39 +8,55 @@ pub struct WireGesture {
 #[derive(Default)]
 pub struct Cutter {
     last: Option<Pos2>,
+    strokes: Vec<[Pos2; 2]>,
+}
+
+pub(super) struct Cut {
+    pub active: bool,
+    pub commit: bool,
+    pub strokes: Vec<[Pos2; 2]>,
 }
 
 impl Cutter {
-    pub fn update(
-        &mut self,
-        events: &[Event],
-        allowed: impl Fn(Pos2) -> bool,
-    ) -> (bool, Vec<[Pos2; 2]>) {
-        let mut strokes = Vec::new();
+    pub fn in_progress(&self) -> bool {
+        self.last.is_some()
+    }
+
+    pub fn update(&mut self, events: &[Event], allowed: impl Fn(Pos2) -> bool) -> Cut {
         let mut used = self.last.is_some();
+        let mut commit = false;
         for event in events {
             match *event {
                 Event::PointerButton {
                     pos,
-                    button: PointerButton::Secondary,
+                    button: PointerButton::Primary,
                     pressed: true,
                     modifiers,
-                } if modifiers.ctrl && allowed(pos) => {
+                } if modifiers.matches_exact(egui::Modifiers::CTRL) && allowed(pos) => {
                     self.last = Some(pos);
+                    self.strokes.clear();
                     used = true;
                 }
                 Event::PointerMoved(pos)
                 | Event::PointerButton {
                     pos,
-                    button: PointerButton::Secondary,
+                    button: PointerButton::Primary,
                     pressed: false,
                     ..
                 } => {
                     if let Some(last) = self.last {
                         if last != pos && allowed(last) && allowed(pos) {
-                            strokes.push([last, pos]);
+                            self.strokes.push([last, pos]);
                         }
-                        self.last = matches!(event, Event::PointerMoved(_)).then_some(pos);
+                        if matches!(event, Event::PointerMoved(_)) {
+                            self.last = Some(pos);
+                        } else {
+                            self.last = None;
+                            commit = allowed(pos);
+                            if !commit {
+                                self.strokes.clear();
+                            }
+                        }
                     }
                 }
                 Event::PointerGone
@@ -49,11 +65,24 @@ impl Cutter {
                     key: egui::Key::Escape,
                     pressed: true,
                     ..
-                } => self.last = None,
+                } => {
+                    self.last = None;
+                    self.strokes.clear();
+                    commit = false;
+                }
                 _ => {}
             }
         }
-        (used, strokes)
+        let strokes = if commit {
+            std::mem::take(&mut self.strokes)
+        } else {
+            self.strokes.clone()
+        };
+        Cut {
+            active: used,
+            commit,
+            strokes,
+        }
     }
 }
 
@@ -118,10 +147,10 @@ impl WireGesture {
             match *event {
                 Event::PointerButton {
                     pos,
-                    button: PointerButton::Secondary,
+                    button: PointerButton::Primary,
                     pressed: true,
                     modifiers,
-                } if modifiers.shift && on_canvas(pos) => {
+                } if modifiers.matches_exact(egui::Modifiers::SHIFT) && on_canvas(pos) => {
                     handled = true;
                     self.drag = Some(Drag {
                         start: pos,
@@ -145,7 +174,7 @@ impl WireGesture {
                 }
                 Event::PointerButton {
                     pos,
-                    button: PointerButton::Secondary,
+                    button: PointerButton::Primary,
                     pressed: false,
                     ..
                 } => {
@@ -238,7 +267,7 @@ mod tests {
     fn button(pos: Pos2, pressed: bool, shift: bool) -> Event {
         Event::PointerButton {
             pos,
-            button: PointerButton::Secondary,
+            button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers {
                 shift,
@@ -286,25 +315,49 @@ mod tests {
         let events = [
             Event::PointerButton {
                 pos: start,
-                button: PointerButton::Secondary,
+                button: PointerButton::Primary,
                 pressed: true,
                 modifiers: Modifiers::CTRL,
             },
             button(end, false, false),
             Event::PointerMoved(pos2(150., 100.)),
         ];
-        let (used, strokes) = cutter.update(&events, |_| true);
-        assert!(used);
-        assert_eq!(strokes, vec![[start, end]]);
+        let cut = cutter.update(&events, |_| true);
+        assert!(cut.active && cut.commit);
+        assert_eq!(cut.strokes, vec![[start, end]]);
         let line = [
             pos2(0., 50.),
             pos2(25., 50.),
             pos2(75., 50.),
             pos2(100., 50.),
         ];
-        assert!(crosses(line, &strokes));
+        assert!(crosses(line, &cut.strokes));
         assert!(!crosses(line, &[[pos2(101., 0.), pos2(101., 100.)]]));
-        assert!(!cutter.update(&[], |_| true).0);
+        assert!(!cutter.update(&[], |_| true).active);
+    }
+
+    #[test]
+    fn cutter_previews_until_release_and_discards_when_released_outside() {
+        let mut cutter = Cutter::default();
+        let start = pos2(20., 30.);
+        let end = pos2(30., 50.);
+        let inside = |p: Pos2| p.x < 40.;
+        let cut = cutter.update(
+            &[
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+                },
+                Event::PointerMoved(end),
+            ],
+            inside,
+        );
+        assert!(cut.active && !cut.commit);
+        assert_eq!(cut.strokes, vec![[start, end]]);
+        let cut = cutter.update(&[button(pos2(45., 55.), false, false)], inside);
+        assert!(!cut.commit && cut.strokes.is_empty());
     }
 
     #[test]

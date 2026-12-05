@@ -105,10 +105,13 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Move by 1", "Ctrl+Shift+arrow"),
             (
                 "Box select on empty canvas",
-                "Left-drag / Ctrl+left-drag to add",
+                "Left-drag / Ctrl+Shift+left-drag to add",
             ),
-            ("Pan the canvas", "Middle-drag / Alt+arrow"),
-            ("Zoom in / out", "+ or = / −"),
+            ("Pan the canvas", "Two-finger scroll / Middle-drag / Alt+arrow"),
+            ("Zoom in / out", "Pinch / Ctrl+scroll / + or = / −"),
+            ("Connect files", "Shift+left-drag"),
+            ("Cut crossed connections", "Ctrl+left-drag"),
+            ("Undo / redo canvas edits", "Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z"),
             ("Fit all cards", "0"),
             (
                 "Connect selected to focused card",

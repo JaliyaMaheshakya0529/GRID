@@ -211,6 +211,12 @@ impl Grid {
             return;
         }
         if modal.inner.0 {
+            if matches!(target, DeleteTarget::Project(project) if self.active.as_ref().is_some_and(|active| active.project.id == project.id))
+                && self.flush().is_err()
+            {
+                self.pending_transition = Some(super::project_recovery::Transition::Delete(state));
+                return;
+            }
             if !state.recycle {
                 match self.remove_from_grid(target, ctx) {
                     Ok(()) => {
@@ -251,6 +257,9 @@ impl Grid {
     ) -> std::io::Result<()> {
         match target {
             DeleteTarget::Project(project) => {
+                if self.active.as_ref().is_some_and(|active| active.project.id == project.id) {
+                    self.flush()?;
+                }
                 let mut settings = self.settings.clone();
                 settings.projects.retain(|item| item.id != project.id);
                 let was_active = settings.active_project.as_ref() == Some(&project.id);
@@ -281,6 +290,7 @@ impl Grid {
                     .join("layouts")
                     .join(format!("{}.json", project.id));
                 storage::save(&layout_path, &layout)?;
+                active.history.record_removal(&active.layout, &layout);
                 active.layout = layout;
                 active.dirty_at = None;
                 active.activity = true;
@@ -334,6 +344,7 @@ impl Grid {
             } else {
                 self.save_settings();
             }
+            self.project_histories.remove(&project.id);
         }
         if let Some(active) = &mut self.active {
             if let Ok(relative) = removed.strip_prefix(&active.project.root) {

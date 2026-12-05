@@ -105,9 +105,9 @@ pub struct Layout {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileVisibility {
-    hidden_paths: HashSet<PathBuf>,
+    pub(super) hidden_paths: HashSet<PathBuf>,
     #[serde(skip_serializing_if = "HashSet::is_empty")]
-    restored_files: HashSet<PathBuf>,
+    pub(super) restored_files: HashSet<PathBuf>,
 }
 
 impl FileVisibility {
@@ -199,7 +199,7 @@ impl Card {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Wire {
     pub from: u64,
     pub to: u64,
@@ -358,6 +358,7 @@ pub fn project_exclusions(root: &Path, data: &Path) -> Vec<PathBuf> {
         Ok(relative) if relative.as_os_str().is_empty() => [
             "settings.json",
             "layouts",
+            super::import_history::DIRECTORY,
             super::thumbnails::DIRECTORY,
             "theme.css",
         ]

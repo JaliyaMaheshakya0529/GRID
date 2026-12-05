@@ -10,6 +10,12 @@ pub fn width(content: egui::Rect) -> f32 {
     (content.width() * 0.52).clamp(190.0, 272.0)
 }
 
+pub(super) fn input_bounds(ctx: &egui::Context, content: egui::Rect, selected: bool) -> Option<egui::Rect> {
+    let id = egui::Id::new("file-inspector").with("motion");
+    let position = ctx.data(|data| data.get_temp::<Motion>(id)).map_or(0.0, |motion| motion.position);
+    (selected || position > 0.0).then(|| panel_rect(content, position))
+}
+
 impl Grid {
     pub(super) fn details(&mut self, ctx: &egui::Context, content: egui::Rect) {
         let selected = self.active.as_ref().and_then(Active::selected).is_some();
@@ -351,6 +357,7 @@ fn connection_rows(
                             remove = Some(index);
                         }
                     });
+                    let previous = wire.label.clone();
                     let field = design::text_field(
                         ui,
                         theme,
@@ -361,11 +368,23 @@ fn connection_rows(
                         field.scroll_to_me(None);
                     }
                     changed |= field.changed();
+                    if field.changed() {
+                        let mut before = wire.clone();
+                        before.label = previous;
+                        let key = field.id.with("wire-rename-in-progress");
+                        let merge = !field.gained_focus()
+                            && ui.ctx().data(|data| data.get_temp::<bool>(key).unwrap_or(false));
+                        active.history.rename_wire(before, wire.clone(), merge);
+                        ui.ctx().data_mut(|data| data.insert_temp(key, field.has_focus()));
+                    } else if field.gained_focus() || field.lost_focus() {
+                        ui.ctx().data_mut(|data| data.remove::<bool>(field.id.with("wire-rename-in-progress")));
+                    }
                 });
         });
     }
     if let Some(index) = remove {
         let wire = active.layout.wires.remove(index);
+        active.history.wires(vec![wire.clone()], Vec::new());
         active
             .fading_wires
             .push((wire.from, wire.to, std::time::Instant::now()));
@@ -374,7 +393,7 @@ fn connection_rows(
     }
     if !found {
         ui.label(
-            egui::RichText::new("Shift + right-drag across two files.")
+            egui::RichText::new("Shift+left-drag across two files.")
                 .small()
                 .color(theme.muted),
         );

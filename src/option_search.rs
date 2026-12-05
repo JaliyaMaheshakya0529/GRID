@@ -5,6 +5,11 @@ enum OptionAction {
     NewProject,
     OpenFolder,
     Import,
+    ImportHistory,
+    LocateFolder,
+    Undo,
+    Redo,
+    ZoomSelection,
     Refresh,
     Rearrange,
     FindFiles,
@@ -16,10 +21,15 @@ enum OptionAction {
     Preferences,
 }
 
-const OPTIONS: [(OptionAction, &str); 12] = [
+const OPTIONS: [(OptionAction, &str); 17] = [
     (OptionAction::NewProject, "New project"),
     (OptionAction::OpenFolder, "Open existing folder"),
     (OptionAction::Import, "Import files"),
+    (OptionAction::ImportHistory, "Import history"),
+    (OptionAction::LocateFolder, "Locate project folder"),
+    (OptionAction::Undo, "Undo"),
+    (OptionAction::Redo, "Redo"),
+    (OptionAction::ZoomSelection, "Zoom to selection"),
     (OptionAction::Refresh, "Refresh files"),
     (OptionAction::Rearrange, "Rearrange items"),
     (OptionAction::FindFiles, "Find files"),
@@ -37,6 +47,7 @@ const OPTIONS: [(OptionAction, &str); 12] = [
 enum SearchResult {
     Option(OptionAction),
     Project(Project),
+    Group(usize),
 }
 
 impl Grid {
@@ -89,6 +100,13 @@ impl Grid {
                     self.option_index = 0;
                 }
                 let query = query.to_lowercase();
+                let groups: Vec<_> = self.active.iter().flat_map(|active| {
+                    active.layout.folders.iter().enumerate().map(|(index, group)| {
+                        let first = group.members.iter().filter_map(|id| active.by_id.get(id))
+                            .map(|&i| active.layout.cards[i].name()).min().unwrap_or_default();
+                        (index, format!("Jump to group · {} · {} files · {first}", group.name, group.members.len()))
+                    })
+                }).filter(|(_, label)| storage::matches_search(&label.to_lowercase(), &query)).collect();
                 let count = OPTIONS
                     .iter()
                     .filter(|(a, label)| {
@@ -106,7 +124,7 @@ impl Grid {
                                 &query,
                             )
                         })
-                        .count();
+                        .count() + groups.len();
                 self.option_index = self
                     .option_index
                     .saturating_add_signed(delta)
@@ -162,6 +180,17 @@ impl Grid {
                                 index += 1;
                                 has_results = true;
                             }
+                            for (group, label) in &groups {
+                                let response = ui.selectable_label(index == self.option_index, label);
+                                if response.gained_focus() || (delta != 0 && index == self.option_index) {
+                                    response.scroll_to_me(None);
+                                }
+                                if response.clicked() || (enter && index == self.option_index) {
+                                    chosen = Some(SearchResult::Group(*group));
+                                }
+                                index += 1;
+                                has_results = true;
+                            }
                             if !has_results {
                                 ui.colored_label(theme.muted, "No matching options or projects.");
                             }
@@ -175,6 +204,11 @@ impl Grid {
         match chosen {
             Some(SearchResult::Project(project)) => self.select_project(project, ctx),
             Some(SearchResult::Option(action)) => self.run_option(action, ctx),
+            Some(SearchResult::Group(index)) => {
+                self.list = false;
+                self.center_on = None;
+                self.fit_target = Some(super::CanvasFit::Group(index));
+            }
             None => self.option_search = Some(query),
         }
     }
@@ -191,6 +225,10 @@ impl Grid {
                 .active
                 .as_ref()
                 .is_some_and(|active| active.layout.visibility.has_hidden_items()),
+            OptionAction::LocateFolder => self.active.as_ref().is_some_and(|active| !active.project.root.is_dir()),
+            OptionAction::Undo => self.history_available(false),
+            OptionAction::Redo => self.history_available(true),
+            OptionAction::ZoomSelection => self.active.as_ref().is_some_and(|active| !active.selection.is_empty()),
             _ => true,
         }
     }
@@ -202,6 +240,15 @@ impl Grid {
                 self.open_project_folder(ctx);
             }
             OptionAction::Import => self.pick_files_to_import(),
+            OptionAction::ImportHistory => self.show_import_history(),
+            OptionAction::LocateFolder => self.locate_project_folder(),
+            OptionAction::Undo => self.apply_history(false, ctx),
+            OptionAction::Redo => self.apply_history(true, ctx),
+            OptionAction::ZoomSelection => {
+                self.list = false;
+                self.center_on = None;
+                self.fit_target = Some(super::CanvasFit::Selection);
+            }
             OptionAction::Rearrange => self.review_organization(false),
             OptionAction::Refresh => self.refresh_project(ctx),
             OptionAction::FindFiles => {

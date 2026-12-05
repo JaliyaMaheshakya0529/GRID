@@ -123,6 +123,15 @@ impl Grid {
     }
 
     pub(super) fn edit_menu(&mut self, ui: &mut egui::Ui, target: Option<egui::Id>) {
+        if target.is_none() {
+            for (redo, label, shortcut) in [(false, "Undo", "Ctrl+Z"), (true, "Redo", "Ctrl+Y")] {
+                if ui.add_enabled(self.history_available(redo), egui::Button::new(label).shortcut_text(shortcut)).clicked() {
+                    ui.close();
+                    self.apply_history(redo, ui.ctx());
+                }
+            }
+            ui.separator();
+        }
         for (command, label, shortcut) in COMMANDS {
             let enabled = target.is_some()
                 || match command {
@@ -259,6 +268,21 @@ impl Grid {
             return;
         }
         use crate::keyboard::shortcut;
+        let history = ctx.input_mut(|input| {
+            if shortcut(input, egui::Modifiers::CTRL, egui::Key::Z) {
+                Some(false)
+            } else if shortcut(input, egui::Modifiers::CTRL, egui::Key::Y)
+                || shortcut(input, egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z)
+            {
+                Some(true)
+            } else {
+                None
+            }
+        });
+        if let Some(redo) = history {
+            self.apply_history(redo, ctx);
+            return;
+        }
         if ctx.input_mut(|input| shortcut(input, egui::Modifiers::NONE, egui::Key::Delete)) {
             self.select_focused_for_action();
             self.confirm_selected_files();

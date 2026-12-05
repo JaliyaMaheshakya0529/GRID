@@ -11,7 +11,7 @@ fn is_maximized(ctx: &egui::Context) -> bool {
     ctx.input(|input| input.viewport().maximized.unwrap_or_default())
 }
 
-fn window_controls(ui: &mut Ui, theme: Theme, area: Rect, maximized: bool) {
+fn window_controls(ui: &mut Ui, theme: Theme, area: Rect, maximized: bool) -> bool {
     use design::Icon;
     use egui::ViewportCommand::{Close, Maximized, Minimized};
     let (size_icon, size_label) = if maximized {
@@ -62,9 +62,13 @@ fn window_controls(ui: &mut Ui, theme: Theme, area: Rect, maximized: bool) {
             },
         );
         if response.on_hover_text(label).clicked() {
+            if closing {
+                return true;
+            }
             ui.ctx().send_viewport_cmd(command);
         }
     }
+    false
 }
 
 fn resize_edge(
@@ -354,11 +358,15 @@ impl Grid {
                                 self.open_preferences(ctx);
                             }
                             ui.separator();
+                            ui.label("Find files   Ctrl+K");
+                            ui.label("Quick Preview   Space");
+                            ui.label("Group selected cards   Ctrl+G");
                             ui.label("Box select   Left-drag on empty canvas");
-                            ui.label("Pan   Middle-drag or scroll with two fingers");
-                            ui.label("Zoom   Ctrl+scroll or pinch");
-                            ui.label("Connect files   Shift + right-drag");
-                            ui.label("Cut connections   Ctrl + right-drag");
+                            ui.label("Add to box selection   Ctrl+Shift+left-drag");
+                            ui.label("Pan   Two-finger scroll or middle-drag");
+                            ui.label("Zoom   Pinch or Ctrl+scroll");
+                            ui.label("Connect files   Shift+left-drag");
+                            ui.label("Cut connections   Ctrl+left-drag");
                             ui.label("Item actions   Right-click");
                         });
                         let caption = Rect::from_min_max(
@@ -402,7 +410,9 @@ impl Grid {
                             }
                         }
                     });
-                window_controls(ui, theme, controls, maximized);
+                if window_controls(ui, theme, controls, maximized) {
+                    self.request_transition(super::project_recovery::Transition::Close, ctx);
+                }
             });
         caption_bounds
     }
@@ -425,6 +435,10 @@ impl Grid {
         {
             ui.close();
             self.pick_files_to_import();
+        }
+        if ui.button("Import history").clicked() {
+            ui.close();
+            self.show_import_history();
         }
         if self.active.is_some() {
             if ui.button("Rearrange items").clicked() {
@@ -815,6 +829,10 @@ impl Grid {
     }
 
     pub(super) fn select_project(&mut self, project: Project, ctx: &egui::Context) {
+        self.request_transition(super::project_recovery::Transition::Select(project), ctx);
+    }
+
+    pub(super) fn select_saved_project(&mut self, project: Project, ctx: &egui::Context) {
         let current = self.active.as_ref().map(|active| active.project.id.clone());
         if current.as_ref() != Some(&project.id) {
             self.back_projects.push(current);
@@ -832,6 +850,10 @@ impl Grid {
     }
 
     fn navigate_projects(&mut self, ctx: &egui::Context, direction: Direction) {
+        self.request_transition(super::project_recovery::Transition::Navigate(direction), ctx);
+    }
+
+    pub(super) fn navigate_saved_projects(&mut self, ctx: &egui::Context, direction: Direction) {
         loop {
             let history = match direction {
                 Direction::Back => &mut self.back_projects,
@@ -862,7 +884,7 @@ impl Grid {
 }
 
 #[derive(Clone, Copy)]
-enum Direction {
+pub(super) enum Direction {
     Back,
     Forward,
 }

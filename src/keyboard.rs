@@ -186,6 +186,12 @@ fn keyboard_reaches_offscreen_files_and_actions() {
 
 impl Grid {
     pub(super) fn keyboard_available(&self, ctx: &Context) -> bool {
+        self.canvas_input_available(ctx)
+            && !self.wire_gesture.in_progress()
+            && !self.cutter.in_progress()
+    }
+
+    pub(super) fn canvas_input_available(&self, ctx: &Context) -> bool {
         self.active
             .as_ref()
             .is_none_or(|a| a.rename_group.is_none())
@@ -200,7 +206,9 @@ impl Grid {
             && self.option_search.is_none()
             && self.export_drag.is_none()
             && self.export_handoff.is_none()
-            && !self.wire_gesture.in_progress()
+            && self.pending_transition.is_none()
+            && self.relink.is_none()
+            && !self.import_history.open
             && !egui::Popup::is_any_open(ctx)
     }
 
@@ -353,7 +361,9 @@ impl Grid {
         let index = current.unwrap_or(0);
         let id = cards[index].id;
         if modifiers.shift && current.is_some() && direction != Vec2::ZERO {
+            active.start_move();
             active.translate_cards(id, direction * if modifiers.ctrl { 1. } else { 10. });
+            active.finish_move();
             active.mark_edited(ctx);
             self.center_on = Some(id);
             return;
