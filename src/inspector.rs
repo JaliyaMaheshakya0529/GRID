@@ -7,12 +7,18 @@ use std::collections::HashSet;
 pub const GUTTER: f32 = 14.0;
 
 pub fn width(content: egui::Rect) -> f32 {
-    (content.width() * 0.52).clamp(190.0, 272.0)
+    (content.width() * 0.52).clamp(208.0, 300.0)
 }
 
-pub(super) fn input_bounds(ctx: &egui::Context, content: egui::Rect, selected: bool) -> Option<egui::Rect> {
+pub(super) fn input_bounds(
+    ctx: &egui::Context,
+    content: egui::Rect,
+    selected: bool,
+) -> Option<egui::Rect> {
     let id = egui::Id::new("file-inspector").with("motion");
-    let position = ctx.data(|data| data.get_temp::<Motion>(id)).map_or(0.0, |motion| motion.position);
+    let position = ctx
+        .data(|data| data.get_temp::<Motion>(id))
+        .map_or(0.0, |motion| motion.position);
     (selected || position > 0.0).then(|| panel_rect(content, position))
 }
 
@@ -25,6 +31,11 @@ impl Grid {
         let busy = ctx
             .pointer_hover_pos()
             .is_some_and(|p| panel_rect(content, 1.).expand(6.).contains(p))
+            || self
+                .active
+                .as_ref()
+                .and_then(Active::selected)
+                .is_some_and(|c| self.editing_name(c.id))
             || ctx.wants_keyboard_input()
             || egui::Popup::is_any_open(ctx)
             || self.deletion.is_some()
@@ -155,7 +166,29 @@ impl Grid {
         let relative = card.path.clone();
         let path = active.project.root.join(&relative);
         let present = card.present;
-        let close = design::dialog_header(ui, theme, &card.name(), "Collapse file details", true);
+        let close = ui
+            .horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close = design::chrome_button(
+                        ui,
+                        theme,
+                        design::Icon::Close,
+                        "Collapse file details",
+                        false,
+                        true,
+                    );
+                    ui.add_sized(
+                        [ui.available_width(), 34.],
+                        egui::Label::new(design::heading(theme, &card.name(), 16.))
+                            .truncate()
+                            .halign(egui::Align::Min),
+                    )
+                    .on_hover_text(card.name());
+                    close
+                })
+                .inner
+            })
+            .inner;
         let key = egui::Id::new("focus-details");
         if ui.is_enabled() && ui.ctx().data(|d| d.get_temp::<u64>(key)) == Some(id) {
             ui.ctx().data_mut(|d| d.remove::<u64>(key));
@@ -172,17 +205,24 @@ impl Grid {
         {
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(relative.display().to_string())
+                    egui::RichText::new(relative.parent().unwrap().display().to_string())
                         .size(11.0)
                         .color(theme.muted),
                 )
-                .wrap(),
+                .truncate(),
             )
             .on_hover_text(relative.display().to_string());
         }
         ui.add_space(4.0);
+        let editing = self.editing_name(id);
+        let active = self.active.as_mut().unwrap();
+        let narrow = ui.available_width() < 252.;
+        let mut rename = false;
         ui.horizontal_wrapped(|ui| {
             if present {
+                if !editing && !narrow {
+                    rename = ui.add(design::secondary("Rename")).clicked();
+                }
                 if ui.add(design::primary(theme, "Open")).clicked() {
                     if let Err(error) = open_file(&path) {
                         self.status = error;
@@ -232,6 +272,14 @@ impl Grid {
         });
         ui.add_space(4.0);
         ui.separator();
+        if present && narrow && !editing {
+            rename = ui.add(design::secondary("Rename")).clicked();
+        }
+        if rename {
+            self.ai_rename(id, ui.ctx());
+        }
+        self.rename_editor(ui, id);
+        let active = self.active.as_mut().unwrap();
         ui.label(design::heading(theme, "Connections", 15.0));
         let (changed, focus) = connection_rows(
             ui,
@@ -251,7 +299,10 @@ impl Grid {
         }
         if !self.status.is_empty() {
             ui.separator();
-            ui.label(egui::RichText::new(&self.status).small().color(theme.muted));
+            ui.add(
+                egui::Label::new(egui::RichText::new(&self.status).color(theme.muted)).truncate(),
+            )
+            .on_hover_text(&self.status);
         }
     }
 }
@@ -373,11 +424,16 @@ fn connection_rows(
                         before.label = previous;
                         let key = field.id.with("wire-rename-in-progress");
                         let merge = !field.gained_focus()
-                            && ui.ctx().data(|data| data.get_temp::<bool>(key).unwrap_or(false));
+                            && ui
+                                .ctx()
+                                .data(|data| data.get_temp::<bool>(key).unwrap_or(false));
                         active.history.rename_wire(before, wire.clone(), merge);
-                        ui.ctx().data_mut(|data| data.insert_temp(key, field.has_focus()));
+                        ui.ctx()
+                            .data_mut(|data| data.insert_temp(key, field.has_focus()));
                     } else if field.gained_focus() || field.lost_focus() {
-                        ui.ctx().data_mut(|data| data.remove::<bool>(field.id.with("wire-rename-in-progress")));
+                        ui.ctx().data_mut(|data| {
+                            data.remove::<bool>(field.id.with("wire-rename-in-progress"))
+                        });
                     }
                 });
         });
@@ -532,4 +588,38 @@ fn reversal_preserves_position_and_settles() {
     }
     assert_eq!(m.position, 0.);
     assert_eq!(m.step(1., 1., false), 1.);
+}
+
+#[test]
+fn long_names_keep_sidebar_actions_compact() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("files");
+    std::fs::create_dir(&root)?;
+    let name = format!("{}.png", "long-file-name-".repeat(10));
+    std::fs::write(root.join(&name), b"data")?;
+    let ctx = egui::Context::default();
+    let mut grid = Grid::open(tmp.path().join("data"), &ctx, std::time::Instant::now())?;
+    grid.add_project(root, false, &ctx);
+    let active = grid.active.as_mut().unwrap();
+    active.add_file(name.into(), None);
+    let id = active.layout.cards[0].id;
+    grid.ai_rename(id, &ctx);
+    grid.status = "Added file ".repeat(100);
+    for width in [182., 274.] {
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(
+                    egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 800.)),
+                ));
+                grid.file_details(&mut body, grid.theme);
+                assert!(
+                    body.min_rect().width() <= width + 1.,
+                    "{:?}",
+                    body.min_rect()
+                );
+                assert!(body.min_rect().height() < 420., "{:?}", body.min_rect());
+            });
+        });
+    }
+    Ok(())
 }

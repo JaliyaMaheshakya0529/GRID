@@ -347,7 +347,7 @@ impl Grid {
                             };
                             history.confirm_clear = false;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.add(crate::design::secondary("Cancel")).clicked() {
                             history.confirm_clear = false;
                         }
                     });

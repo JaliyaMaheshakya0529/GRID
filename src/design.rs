@@ -59,7 +59,7 @@ pub fn apply(theme: Theme, ctx: &egui::Context) {
         .insert(TextStyle::Heading, display_font(theme.heading_size));
     style.spacing.item_spacing = Vec2::splat(theme.gap);
     style.spacing.button_padding = vec2(11.0, 4.0);
-    style.spacing.interact_size.y = 30.0;
+    style.spacing.interact_size.y = 34.0;
     let mut visuals = match mode {
         egui::Theme::Dark => egui::Visuals::dark(),
         egui::Theme::Light => egui::Visuals::light(),
@@ -105,6 +105,9 @@ pub fn apply(theme: Theme, ctx: &egui::Context) {
     } else {
         0.15
     };
+    visuals.hyperlink_color = theme.text;
+    visuals.warn_fg_color = theme.text;
+    visuals.error_fg_color = theme.danger;
     style.visuals = visuals;
     ctx.set_style(style);
 }
@@ -119,16 +122,24 @@ pub fn heading(theme: Theme, text: impl Into<String>, size: f32) -> RichText {
         .color(theme.text)
 }
 
+fn action_size() -> egui::Vec2 {
+    vec2(76.0, 34.0)
+}
+
+pub fn secondary(text: &str) -> egui::Button<'_> {
+    egui::Button::new(text).min_size(action_size())
+}
+
 pub fn primary(theme: Theme, text: &str) -> egui::Button<'_> {
     egui::Button::new(
         RichText::new(text)
-            .font(display_font(theme.button_size))
+            .text_style(TextStyle::Button)
             .color(theme.accent_text),
     )
     .fill(theme.accent)
     .stroke(Stroke::NONE)
     .corner_radius(theme.button_radius.round() as u8)
-    .min_size(vec2(0.0, 34.0))
+    .min_size(action_size())
 }
 
 #[derive(Clone, Copy)]
@@ -598,7 +609,7 @@ pub fn fit_line(
 ) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, tint, width.max(1.0));
     job.wrap.max_rows = 1;
-    job.wrap.overflow_character = None;
+    job.wrap.overflow_character = Some('\u{2026}');
     job.wrap.break_anywhere = true;
     painter.layout_job(job)
 }
@@ -687,14 +698,14 @@ pub fn empty_canvas(
     painter.text(
         center - vec2(0., 21.),
         egui::Align2::CENTER_CENTER,
-        "Add your first files",
+        if panel.width() < 210. { "Add files" } else { "Add your first files" },
         display_font(21.),
         theme.text,
     );
     painter.text(
-        center + vec2(0., 8.),
+        center + vec2(0., 12.),
         egui::Align2::CENTER_CENTER,
-        "Drop to move files here. Right-drag to choose copy or move.",
+        if panel.width() < 225. { "Drop to move.\nRight-drag to copy." } else { "Drop files here to move them.\nRight-drag to copy or move." },
         display_font(13.),
         theme.muted,
     );
@@ -763,7 +774,7 @@ pub fn danger(theme: Theme, text: &str) -> egui::Button<'_> {
         .fill(theme.card.lerp_to_gamma(theme.danger, 0.16))
         .stroke(Stroke::NONE)
         .corner_radius(theme.button_radius.round() as u8)
-        .min_size(vec2(0.0, 34.0))
+        .min_size(action_size())
 }
 
 pub use crate::motion::ease;

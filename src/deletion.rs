@@ -201,7 +201,7 @@ impl Grid {
                     design::primary(theme, "Remove from GRID")
                 };
                 let confirm = ui.add_enabled(!importing, button).clicked();
-                let cancel = ui.button("Cancel").clicked();
+                let cancel = ui.add(crate::design::secondary("Cancel")).clicked();
                 (confirm, cancel || close.clicked())
             })
             .inner

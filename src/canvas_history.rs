@@ -198,7 +198,11 @@ impl History {
     }
 
     pub(super) fn groups(&mut self, before: &[VirtualFolder], after: &[VirtualFolder]) {
-        let mut action = Action::default();
+        self.group_moves(before,after,Vec::new());
+    }
+
+    pub(super) fn group_moves(&mut self, before: &[VirtualFolder], after: &[VirtualFolder], moves: Vec<(u64,[f32;2],[f32;2])>) {
+        let mut action = Action { moves, ..Default::default() };
         action.groups(before, after);
         self.push(action);
     }
@@ -304,6 +308,7 @@ impl Active {
     }
 
     pub(super) fn finish_move(&mut self) {
+        if self.move_start.is_some() { self.separate_groups(&[], false); }
         if let Some(start) = self.move_start.take() {
             self.history.push(Action {
                 moves: self

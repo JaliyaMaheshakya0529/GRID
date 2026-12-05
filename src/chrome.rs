@@ -45,7 +45,7 @@ fn window_controls(ui: &mut Ui, theme: Theme, area: Rect, maximized: bool) -> bo
         );
         let closing = matches!(icon, Icon::Close);
         let fill = if closing {
-            egui::Color32::from_rgb(164, 43, 53)
+            egui::Color32::from_gray(72)
         } else {
             theme.hover
         };
@@ -395,9 +395,18 @@ impl Grid {
                                     center,
                                     vec2((2.0 * half_width).min(220.0), caption.height()),
                                 );
+                                let mut label = active.project.name().to_string();
+                                if let Some((name, progress)) = self.background_rename() {
+                                    label = name;
+                                    let mut bar = title;
+                                    bar.min.y = bar.max.y - 3.;
+                                    ui.painter().rect_filled(bar, 2, theme.border);
+                                    bar.max.x = bar.min.x + bar.width() * progress;
+                                    ui.painter().rect_filled(bar, 2, theme.accent);
+                                }
                                 let galley = design::fit_line(
                                     ui.painter(),
-                                    &active.project.name(),
+                                    &label,
                                     egui::FontId::proportional(theme.body_size),
                                     theme.muted,
                                     title.width(),

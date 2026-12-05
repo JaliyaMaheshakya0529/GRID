@@ -19,10 +19,9 @@ enum OptionAction {
     ResetView,
     Restore,
     Preferences,
-    AiAutoWire,
 }
 
-const OPTIONS: [(OptionAction, &str); 18] = [
+const OPTIONS: [(OptionAction, &str); 17] = [
     (OptionAction::NewProject, "New project"),
     (OptionAction::OpenFolder, "Open existing folder"),
     (OptionAction::Import, "Import files"),
@@ -39,7 +38,6 @@ const OPTIONS: [(OptionAction, &str); 18] = [
     (OptionAction::Files, "Show project files"),
     (OptionAction::ResetView, "Reset canvas view"),
     (OptionAction::Restore, "Restore hidden files and folders"),
-    (OptionAction::AiAutoWire, "AI Auto-Wire"),
     (
         OptionAction::Preferences,
         "Preferences · Theme, keyboard shortcuts, and imports",
@@ -228,8 +226,6 @@ impl Grid {
                 .as_ref()
                 .is_some_and(|active| active.layout.visibility.has_hidden_items()),
             OptionAction::LocateFolder => self.active.as_ref().is_some_and(|active| !active.project.root.is_dir()),
-            OptionAction::AiAutoWire => self.active.as_ref()
-                .is_some_and(|active| (2..=16).contains(&active.selection.len())),
             OptionAction::Undo => self.history_available(false),
             OptionAction::Redo => self.history_available(true),
             OptionAction::ZoomSelection => self.active.as_ref().is_some_and(|active| !active.selection.is_empty()),
@@ -286,7 +282,6 @@ impl Grid {
                 }
             }
             OptionAction::Preferences => self.open_preferences(ctx),
-            OptionAction::AiAutoWire => self.ai_auto_wire(ctx),
         }
     }
 }

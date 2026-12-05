@@ -8,6 +8,115 @@ pub(super) struct GroupBounds {
 }
 
 impl Active {
+    // Reserve the largest header footprint across zoom levels, even when collapsed.
+    // Place unchanged groups first so a drop doesn't displace its neighbours.
+    pub(super) fn separate_groups(
+        &mut self,
+        pack: &[u64],
+        repair: bool,
+    ) -> Vec<(u64, [f32; 2], [f32; 2])> {
+        let mut pack: HashSet<_> = pack.iter().copied().collect();
+        if repair {
+            let frames = self.group_bounds(1., |c| {
+                Rect::from_min_size(c.point.into(), super::CARD_SIZE)
+            });
+            for (i, g) in self.layout.folders.iter().enumerate() {
+                if g.import_category.is_some()
+                    && frames
+                        .iter()
+                        .enumerate()
+                        .any(|(j, f)| i != j && f.frame.intersects(frames[i].frame))
+                {
+                    pack.extend(g.members.iter().copied());
+                }
+            }
+        }
+        let mut occupied: Vec<Rect> = Vec::new();
+        let mut moves = Vec::new();
+        let mut groups: Vec<_> = self.layout.folders.iter().collect();
+        groups.sort_by_key(|g| {
+            g.members.iter().any(|id| {
+                pack.contains(id)
+                    || self
+                        .move_start
+                        .as_ref()
+                        .and_then(|m| m.get(id))
+                        .is_some_and(|old| {
+                            self.by_id
+                                .get(id)
+                                .is_some_and(|i| self.layout.cards[*i].point != *old)
+                        })
+            })
+        });
+        for group in groups {
+            let mut indices: Vec<_> = group
+                .members
+                .iter()
+                .filter_map(|id| self.by_id.get(id).copied())
+                .collect();
+            indices.sort_unstable();
+            if indices.is_empty() {
+                continue;
+            }
+            let mut points: Vec<_> = indices
+                .iter()
+                .map(|i| egui::Pos2::from(self.layout.cards[*i].point))
+                .collect();
+            let bounds = |pts: &[egui::Pos2]| {
+                let mut rect = pts
+                    .iter()
+                    .fold(Rect::NOTHING, |r, p| {
+                        r.union(Rect::from_min_size(*p, super::CARD_SIZE))
+                    })
+                    .expand(20.);
+                rect.min.y -= 80.;
+                rect
+            };
+            let free = |r: Rect| !occupied.iter().any(|o| o.expand(24.).intersects(r));
+            let mut frame = bounds(&points);
+            if group.import_category.is_some()
+                && (group.members.iter().any(|id| pack.contains(id)) || (repair && !free(frame)))
+            {
+                let anchor = points[0];
+                let cols = (points.len() as f32).sqrt().ceil().clamp(1., 4.) as usize;
+                for (n, p) in points.iter_mut().enumerate() {
+                    *p = anchor
+                        + vec2(
+                            (n % cols) as f32 * (super::CARD_SIZE.x + 24.),
+                            (n / cols) as f32 * (super::CARD_SIZE.y + 24.),
+                        );
+                }
+                frame = bounds(&points);
+            }
+            let mut delta = Vec2::ZERO;
+            if !free(frame) {
+                delta = occupied
+                    .iter()
+                    .flat_map(|o| {
+                        [
+                            vec2(o.right() + 32. - frame.left(), 0.),
+                            vec2(o.left() - 32. - frame.right(), 0.),
+                            vec2(0., o.bottom() + 32. - frame.top()),
+                            vec2(0., o.top() - 32. - frame.bottom()),
+                        ]
+                    })
+                    .filter(|d| free(frame.translate(*d)))
+                    .min_by(|a, b| a.length_sq().total_cmp(&b.length_sq()))
+                    .unwrap_or_default();
+            }
+            occupied.push(frame.translate(delta));
+            for (i, p) in indices.into_iter().zip(points) {
+                let card = &mut self.layout.cards[i];
+                let next = (p + delta).into();
+                if card.point != next {
+                    moves.push((card.id, card.point, next));
+                    card.point = next;
+                }
+            }
+        }
+        moves
+    }
+
     pub(super) fn move_dragged_group(&mut self, ui: &egui::Ui, zoom: f32) {
         if ui.ctx().current_pass_index() != 0 || !ui.input(|i| i.pointer.primary_down()) {
             return;
@@ -63,7 +172,9 @@ impl Active {
             expanded: true,
             members,
         });
-        self.history.groups(&before, &self.layout.folders);
+        let moves = self.separate_groups(&[], false);
+        self.history
+            .group_moves(&before, &self.layout.folders, moves);
         self.mark_edited(ctx);
     }
 
@@ -72,16 +183,28 @@ impl Active {
             return;
         }
         let before = self.layout.folders.clone();
-        let mut grouped: HashSet<_> = before.iter().flat_map(|group| group.members.iter().copied()).collect();
+        let mut grouped: HashSet<_> = before
+            .iter()
+            .flat_map(|group| group.members.iter().copied())
+            .collect();
         let mut changed = false;
         for id in ids.iter().copied() {
-            let Some(card) = self.by_id.get(&id).map(|index| &self.layout.cards[*index])
-                .filter(|card| card.present) else { continue };
+            let Some(card) = self
+                .by_id
+                .get(&id)
+                .map(|index| &self.layout.cards[*index])
+                .filter(|card| card.present)
+            else {
+                continue;
+            };
             if !grouped.insert(id) {
                 continue;
             }
             let category = super::storage::category(&card.path);
-            if let Some(group) = self.layout.folders.iter_mut()
+            if let Some(group) = self
+                .layout
+                .folders
+                .iter_mut()
                 .find(|group| group.import_category.as_deref() == Some(category))
             {
                 group.members.insert(id);
@@ -96,7 +219,9 @@ impl Active {
             changed = true;
         }
         if changed {
-            self.history.groups(&before, &self.layout.folders);
+            let moves = self.separate_groups(ids, false);
+            self.history
+                .group_moves(&before, &self.layout.folders, moves);
             self.mark_edited(ctx);
         }
     }
@@ -106,8 +231,13 @@ impl Active {
             return;
         }
         let paths = std::mem::take(&mut self.layout.pending_import_groups);
-        let mut ids: Vec<_> = paths.iter()
-            .filter_map(|path| self.by_path.get(path).map(|index| self.layout.cards[*index].id))
+        let mut ids: Vec<_> = paths
+            .iter()
+            .filter_map(|path| {
+                self.by_path
+                    .get(path)
+                    .map(|index| self.layout.cards[*index].id)
+            })
             .collect();
         ids.sort_unstable();
         self.group_imports(ctx, &ids);
@@ -141,8 +271,8 @@ impl Active {
         zoom: f32,
         bounds: impl Fn(&Card) -> Rect,
     ) -> Vec<GroupBounds> {
-        let padding = (20. * zoom).max(5.);
-        let height = (40. * zoom).max(23.);
+        let padding = 20. * zoom;
+        let height = (40. * zoom).max(23.).min(80. * zoom);
         self.layout
             .folders
             .iter()
@@ -165,7 +295,7 @@ impl Active {
                 } else {
                     232. * zoom
                 };
-                let header = Rect::from_min_size(top, vec2(width.max(110.), height));
+                let header = Rect::from_min_size(top, vec2(width, height));
                 let frame = if group.expanded {
                     header.union(members.expand(padding))
                 } else {
@@ -263,6 +393,7 @@ impl Active {
                 Stroke::new(1.0_f32, theme.border.lerp_to_gamma(theme.focus, 0.5)),
                 StrokeKind::Inside,
             );
+            let painter = &painter.with_clip_rect(header.intersect(painter.clip_rect()));
             let center = toggle.center();
             let size = (header.height() * 0.13).clamp(3., 6.);
             let chip = Rect::from_center_size(center, Vec2::splat(header.height() * 0.64));
@@ -292,6 +423,22 @@ impl Active {
                 points.to_vec(),
                 Stroke::new(1.6_f32, theme.focus),
             ));
+            if header.width() < 110. || header.height() < 19. {
+                let text = design::fit_line(
+                    painter,
+                    &group.name,
+                    egui::FontId::proportional((header.height() * 0.62).min(11.)),
+                    theme.text,
+                    title.width() - 3.,
+                );
+                painter.galley(
+                    title.left_center() - vec2(0., text.size().y / 2.),
+                    text,
+                    theme.text,
+                );
+                disclosure.on_hover_text(action);
+                continue;
+            }
             let count = painter.layout_no_wrap(
                 group.members.len().to_string(),
                 egui::FontId::proportional((12. * zoom).clamp(10., 18.)),
@@ -369,7 +516,7 @@ impl super::Grid {
                         || (!name.trim().is_empty()
                             && field.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(crate::design::secondary("Cancel")).clicked() {
                         ui.close();
                     }
                     save
@@ -424,5 +571,43 @@ fn grouping_preserves_cards_and_connections_across_save_and_collapse() -> std::i
     assert_eq!(layout.cards[1].point, [250., 0.]);
     active.expand_group_for(ids[1], &ctx);
     assert!(active.collapsed_groups().is_empty());
+    Ok(())
+}
+
+#[test]
+fn interleaved_imports_and_old_overlaps_stay_apart_at_all_scales() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("files");
+    std::fs::create_dir(&root)?;
+    let ctx = egui::Context::default();
+    let mut grid = super::Grid::open(tmp.path().join("data"), &ctx, std::time::Instant::now())?;
+    grid.add_project(root, false, &ctx);
+    let active = grid.active.as_mut().unwrap();
+    for name in ["a.png", "b.txt", "c.png", "d.txt", "e.psd"] {
+        active.add_file(name.into(), None);
+    }
+    let ids: Vec<_> = active.layout.cards.iter().map(|c| c.id).collect();
+    active.group_imports(&ctx, &ids);
+    assert_eq!(active.layout.folders.len(), 3);
+    for repair in [false, true] {
+        if repair {
+            for c in &mut active.layout.cards {
+                c.point = [0., 0.];
+            }
+            active.separate_groups(&[], true);
+        }
+        for z in [0.08, 0.3, 0.55, 1., 2.] {
+            let frames = active.group_bounds(z, |c| {
+                Rect::from_min_size(
+                    egui::pos2(c.point[0] * z, c.point[1] * z),
+                    super::CARD_SIZE * z,
+                )
+            });
+            for (i, f) in frames.iter().enumerate() {
+                assert!(frames[..i].iter().all(|o| !o.frame.intersects(f.frame)));
+            }
+        }
+        assert!(active.separate_groups(&[], true).is_empty());
+    }
     Ok(())
 }

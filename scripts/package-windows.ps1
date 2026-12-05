@@ -73,8 +73,8 @@ GRID for Windows x64
 Extract the entire ZIP, then double-click GRID.exe. Keep the GRID AI folder
 next to the executable. GRID starts the bundled AI model when you use it.
 
-Right-click a file and choose Rename with AI. Select 2-16 cards, then
-right-click a selected card and choose AI Auto-Wire to review connections.
+Right-click a file and choose Rename. Type a name or click the sparkle icon
+inside the field for a fresh AI suggestion.
 Open Preferences to enable automatic AI renaming during imports.
 
 The bundled model is SmolVLM2-500M Video Instruct, served locally by llama.cpp.

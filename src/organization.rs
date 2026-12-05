@@ -192,7 +192,7 @@ struct Plan {
     protected: Option<(&'static str, PathBuf)>,
 }
 
-fn inspect(root: &Path, excluded: &[PathBuf]) -> io::Result<Plan> {
+fn inspect(root: &Path, excluded: &[PathBuf], categories: &Path) -> io::Result<Plan> {
     // A nested media or source folder can itself be part of a larger project.
     for parent in root.ancestors().skip(1).filter(|p| p.parent().is_some()) {
         for entry in fs::read_dir(parent)? {
@@ -229,19 +229,33 @@ fn inspect(root: &Path, excluded: &[PathBuf]) -> io::Result<Plan> {
             }
         }
     }
-    inspect_tree(root, excluded)
+    inspect_tree(root, excluded, categories)
 }
 
-fn inspect_tree(root: &Path, excluded: &[PathBuf]) -> io::Result<Plan> {
+fn inspect_tree(root: &Path, excluded: &[PathBuf], categories: &Path) -> io::Result<Plan> {
     let mut plan = Plan::default();
     for entry in walkdir::WalkDir::new(root).min_depth(1).follow_links(false) {
         let entry = entry?;
-        if let Some(kind) = marker(entry.path()) {
+        let parent = entry.path().parent().unwrap();
+        let bucket = parent.parent() == Some(categories)
+            && storage::FOLDERS.iter().any(|name| {
+                parent
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))
+            });
+        if let Some(kind) = marker(entry.path())
+            && !(kind == "linked asset" && (bucket || (categories == root && parent == root)))
+        {
             plan.protected = Some((kind, entry.path().to_owned()));
             plan.files.clear();
             break;
         }
-        if entry.depth() == 1
+        if (entry.depth() == 1 || bucket)
+            && !(bucket
+                && parent
+                    .file_name()
+                    .unwrap()
+                    .eq_ignore_ascii_case(std::ffi::OsStr::new(storage::category(entry.path()))))
             && !storage::ignored(
                 entry.path().strip_prefix(root).map_err(io::Error::other)?,
                 excluded,
@@ -269,9 +283,10 @@ impl Grid {
         let Some(active) = &self.active else { return };
         let root = active.project.root.clone();
         let excluded = active.excluded.clone();
+        let categories = base(&active.project);
         let (tx, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(inspect(&root, &excluded));
+            let _ = tx.send(inspect(&root, &excluded, &categories));
         });
         self.organization = Some(Review {
             opening,
@@ -315,7 +330,7 @@ impl Grid {
                         if ui.button("Copy here").clicked() {
                             return Some(false);
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.add(crate::design::secondary("Cancel")).clicked() {
                             ui.close();
                         }
                         None
@@ -349,7 +364,6 @@ impl Grid {
         }
         let validated = review.confirmed.is_some()
             && review.plan.as_ref().and_then(|r| r.as_ref().ok()) == review.confirmed.as_ref();
-        let mut group_virtually = false;
         let theme = self.theme;
         let modal = egui::Modal::new("organization".into())
             .frame(super::design::dialog_frame(theme))
@@ -406,12 +420,12 @@ impl Grid {
                                     .wrap(),
                             )
                             .on_hover_text(&marker);
-                            ui.label("Group files on the canvas to preserve their locations.");
+                            ui.label("Sorting is blocked to protect links in this project.");
                         } else if plan.files.is_empty() {
-                            ui.label(egui::RichText::new("No loose files to move").strong());
+                            ui.label(egui::RichText::new("No files need sorting").strong());
                             ui.colored_label(
                                 theme.muted,
-                                "Files in subfolders keep their current locations.",
+                                "Files in custom subfolders keep their current locations.",
                             );
                         } else {
                             ui.label(
@@ -426,16 +440,22 @@ impl Grid {
                                 .max_height(210.)
                                 .show(ui, |ui| {
                                     for file in &plan.files {
-                                        let name =
-                                            file.file_name().unwrap_or_default().to_string_lossy();
+                                        let name = file
+                                            .strip_prefix(&active.project.root)
+                                            .unwrap_or(file)
+                                            .to_string_lossy();
                                         let folder = base.join(storage::category(file));
                                         ui.horizontal(|ui| {
                                             ui.allocate_ui(egui::vec2(140., 19.), |ui| {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(storage::category(
-                                                            file,
-                                                        ))
+                                                        egui::RichText::new(
+                                                            folder
+                                                                .strip_prefix(&active.project.root)
+                                                                .unwrap_or(&folder)
+                                                                .display()
+                                                                .to_string(),
+                                                        )
                                                         .color(theme.muted),
                                                     )
                                                     .wrap(),
@@ -461,15 +481,8 @@ impl Grid {
                 ui.add_space(4.);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(Ok(plan)) = &review.plan {
-                        if plan.protected.is_some() {
-                            let ready = active.scanned && !active.layout.cards.is_empty();
-                            group_virtually = ui
-                                .add_enabled(
-                                    ready,
-                                    super::design::primary(theme, "Group on canvas"),
-                                )
-                                .clicked();
-                        } else if !plan.files.is_empty()
+                        if plan.protected.is_none()
+                            && !plan.files.is_empty()
                             && ui
                                 .add(super::design::primary(theme, "Move listed files"))
                                 .clicked()
@@ -480,7 +493,7 @@ impl Grid {
                     if review.opening && ui.button("Organize new imports only").clicked() {
                         return Some(false);
                     }
-                    if ui.button("Close").clicked() {
+                    if ui.add(crate::design::secondary("Close")).clicked() {
                         ui.close();
                     }
                     None
@@ -488,43 +501,6 @@ impl Grid {
                 .inner
             });
         if modal.should_close() {
-            return;
-        }
-        if group_virtually {
-            let layout = &mut active.layout;
-            let grouped: std::collections::HashSet<_> = layout
-                .folders
-                .iter()
-                .flat_map(|group| group.members.iter().copied())
-                .collect();
-            for category in storage::FOLDERS {
-                let ids: std::collections::HashSet<_> = layout
-                    .cards
-                    .iter()
-                    .filter(|c| {
-                        c.present
-                            && !grouped.contains(&c.id)
-                            && storage::category(&c.path) == category
-                    })
-                    .map(|c| c.id)
-                    .collect();
-                if ids.is_empty() {
-                    continue;
-                }
-                if let Some(folder) = layout.folders.iter_mut().find(|f| f.name == category) {
-                    folder.members.extend(ids);
-                } else {
-                    layout.folders.push(storage::VirtualFolder {
-                        import_category: None,
-                        name: category.into(),
-                        expanded: false,
-                        members: ids,
-                    });
-                }
-            }
-            active.mark_edited(ctx);
-            self.list = false;
-            self.status = "Grouped project files on the canvas.".into();
             return;
         }
         if modal.inner == Some(true) && !validated {
@@ -543,7 +519,13 @@ impl Grid {
                 let mut count = 0;
                 if arrange {
                     for file in &review.plan.take().unwrap()?.files {
-                        if !fs::symlink_metadata(file)?.is_file() {
+                        if !fs::symlink_metadata(file)?.is_file()
+                            || file.canonicalize()?
+                                != active.project.root.canonicalize()?.join(
+                                    file.strip_prefix(&active.project.root)
+                                        .map_err(io::Error::other)?,
+                                )
+                        {
                             return Err(io::Error::other("An item changed since the review"));
                         }
                         if let storage::Imported::Added(dest) =
@@ -579,7 +561,10 @@ mod tests {
         fs::create_dir(root.join("assets"))?;
         fs::write(root.join("loose.png"), "picture")?;
         fs::write(root.join("assets/clip.mov"), "clip")?;
-        assert_eq!(inspect_tree(root, &[])?.files, vec![root.join("loose.png")]);
+        assert_eq!(
+            inspect_tree(root, &[], &root.join("Imports"))?.files,
+            vec![root.join("loose.png")]
+        );
         for name in [
             "Cargo.toml",
             "package.json",
@@ -590,10 +575,45 @@ mod tests {
         ] {
             let path = root.join("assets").join(name);
             fs::write(&path, "marker")?;
-            let plan = inspect_tree(root, &[])?;
+            let plan = inspect_tree(root, &[], &root.join("Imports"))?;
             assert!(plan.protected.is_some() && plan.files.is_empty());
             fs::remove_file(path)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rearrange_sorts_managed_buckets_on_disk_once() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let project = Project {
+            id: "test".into(),
+            root: root.to_owned(),
+            managed: true,
+        };
+        for folder in ["Unsorted", "Images", "3D", "Custom"] {
+            fs::create_dir(root.join(folder))?;
+        }
+        for file in [
+            "Unsorted/report.xlsx",
+            "Images/readme.txt",
+            "3D/world.blend",
+            "Custom/photo.png",
+        ] {
+            fs::write(root.join(file), file)?;
+        }
+        let plan = inspect_tree(root, &[], root)?;
+        assert_eq!(plan.files.len(), 2);
+        for file in plan.files {
+            move_item(&project, &file, true)?;
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("Documents/report.xlsx"))?,
+            "Unsorted/report.xlsx"
+        );
+        assert!(root.join("Documents/readme.txt").exists());
+        assert!(root.join("Custom/photo.png").exists());
+        assert!(inspect_tree(root, &[], root)?.files.is_empty());
         Ok(())
     }
 

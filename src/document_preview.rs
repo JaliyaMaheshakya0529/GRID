@@ -53,7 +53,7 @@ pub(super) fn package_excerpt<R: Read + Seek>(
                     .map(|node| text_runs(node, "t")),
             )
         }
-        "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" => worksheet(archive),
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" => worksheet(archive, false),
         "pptx" | "pptm" | "potx" | "potm" | "ppsx" | "ppsm" => {
             let first = first_slide(archive);
             let xml = part(archive, &first)?;
@@ -159,7 +159,7 @@ pub(super) fn first_sheet<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> (
     )
 }
 
-fn worksheet<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String> {
+pub(super) fn worksheet<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, for_naming: bool) -> Option<String> {
     let (name, part_name) = first_sheet(archive);
     let xml = part(archive, &part_name)?;
     let document = parse(&xml)?;
@@ -179,17 +179,21 @@ fn worksheet<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<String>
         .map(|row| {
             row.children()
                 .filter(|node| node.has_tag_name("c"))
-                .take(4)
+                .take(if for_naming { 12 } else { 4 })
                 .map(|cell| {
                     cell_value(cell, &shared)
                         .trim()
                         .chars()
-                        .take(7)
+                        .take(if for_naming { 120 } else { 7 })
                         .collect::<String>()
                 })
                 .collect::<Vec<_>>()
-                .join(" | ")
+                .join(if for_naming { " " } else { " | " })
         });
+    if for_naming {
+        let text = rows.filter(|row| !row.trim().is_empty()).take(16).collect::<Vec<_>>().join("\n");
+        return (!text.is_empty()).then_some(text);
+    }
     summary(
         &format!("Excel - {name}"),
         rows.filter(|row| row.chars().any(|c| c != '|' && !c.is_whitespace())),

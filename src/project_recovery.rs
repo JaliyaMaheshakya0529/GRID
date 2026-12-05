@@ -191,7 +191,7 @@ impl Grid {
                     ui.label("The saved cards will remain on the canvas as missing.");
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(crate::design::secondary("Cancel")).clicked() {
                         ui.close();
                     }
                     ui.button(if no_matches {

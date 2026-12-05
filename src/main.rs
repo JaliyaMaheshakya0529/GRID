@@ -237,6 +237,7 @@ impl Active {
             move_start: None,
         };
         active.reindex();
+        if !active.separate_groups(&[], true).is_empty() { active.mark_edited(ctx); }
         active.start_watcher(ctx);
         active.start_scan(ctx);
         active
@@ -505,6 +506,7 @@ struct Grid {
     preferences: Option<preferences::Preferences>,
     ai_runtime: grid_ai_runtime::Runtime,
     ai_review: Option<grid_ai::Review>,
+    rename_drafts: std::collections::BTreeMap<u64, grid_ai::Review>,
     settings: Settings,
     active: Option<Active>,
     project_histories: HashMap<String, canvas_history::History>,
@@ -604,6 +606,7 @@ impl Grid {
             preferences: None,
             ai_runtime: Default::default(),
             ai_review: None,
+            rename_drafts: Default::default(),
             settings,
             active: None,
             project_histories: HashMap::new(),
@@ -1120,6 +1123,11 @@ impl Grid {
             if let Some(error) = ai_error {
                 details.push(format!("AI renaming paused for this import. Original names used for remaining files. {error}"));
             }
+            let added = details.iter().filter(|s| s.starts_with("Added ")).count();
+            if added > 1 {
+                details.retain(|s| !s.starts_with("Added "));
+                details.push(format!("Added {added} items"));
+            }
             self.status = details.join("  •  ");
         }
     }
@@ -1335,7 +1343,7 @@ impl Grid {
                         if hit.hovered() {
                             self.hovered_file = Some(card.id);
                         }
-                        theme.file_color(self.app_accents.get(&path))
+                        theme.text
                     } else {
                         theme.muted
                     };
@@ -1351,7 +1359,7 @@ impl Grid {
                                 if design::menu_action(ui, theme, design::Icon::Open, "Open file") {
                                     open = Some(active.project.root.join(&card.path));
                                 }
-                                if ui.button("Rename with AI").clicked() {
+                                if ui.button("Rename").clicked() {
                                     ai_rename = Some(card.id);
                                     ui.close();
                                 }
@@ -2114,7 +2122,6 @@ impl Grid {
         let mut drag_selection = None;
         let mut group_selection_from = None;
         let mut ai_rename_from = None;
-        let mut ai_auto_wire = false;
         let mut delete_card = None;
         let mut open = None;
         let preview = self.wire_gesture.preview();
@@ -2239,12 +2246,8 @@ impl Grid {
                     {
                         open = Some(path.clone());
                     }
-                    if card.present && ui.button("Rename with AI").clicked() {
+                    if card.present && ui.button("Rename").clicked() {
                         ai_rename_from = Some(card.id);
-                        ui.close();
-                    }
-                    if active.selection.len() >= 2 && ui.button("AI Auto-Wire").clicked() {
-                        ai_auto_wire = true;
                         ui.close();
                     }
                     if ui
@@ -2541,10 +2544,6 @@ impl Grid {
             self.ai_rename(id, ctx);
             return;
         }
-        if ai_auto_wire {
-            self.ai_auto_wire(ctx);
-            return;
-        }
         if !self.picker_import.is_empty() {
             let position = if active.layout.cards.is_empty() {
                 vec2(32.0, 32.0)
@@ -2712,7 +2711,7 @@ impl Grid {
                             || valid
                                 && field.lost_focus()
                                 && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                        let cancel = ui.button("Cancel").clicked();
+                        let cancel = ui.add(crate::design::secondary("Cancel")).clicked();
                         (create, cancel || close.clicked(), existing)
                     })
                     .inner
@@ -2882,7 +2881,7 @@ impl eframe::App for Grid {
         self.delete_dialog(ctx);
         self.show_quick_preview(ctx);
         self.preferences_dialog(ctx);
-        self.ai_dialog(ctx);
+        self.poll_renames(ctx);
         self.import_history_dialog(ctx);
         self.relink_dialog(ctx);
         self.save_recovery_ui(ctx);

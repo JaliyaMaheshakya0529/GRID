@@ -35,6 +35,7 @@ pub struct Settings {
     pub appearance: crate::theme::Mode,
     pub canvas_titles_only: bool,
     pub auto_rename_imports: bool,
+    pub review_ai_names: bool,
     pub disable_import_groups: bool,
     pub version: u32,
     pub projects: Vec<Project>,

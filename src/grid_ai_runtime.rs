@@ -1,10 +1,10 @@
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     ffi::c_void,
     io,
     net::TcpListener,
     os::windows::{io::AsRawHandle, process::CommandExt},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     ptr::null,
     sync::{Arc, Mutex},
@@ -28,7 +28,7 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(super) fn for_package(executable: &std::path::Path) -> Self {
+    pub(super) fn for_package(executable: &Path) -> Self {
         Self {
             client: Arc::new(Client {
                 test_executable: Some(executable.to_owned()),
@@ -55,7 +55,7 @@ pub(super) struct Client {
     server: Mutex<Option<Server>>,
     job: Mutex<JobState>,
     #[cfg(test)]
-    test_executable: Option<std::path::PathBuf>,
+    test_executable: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -102,6 +102,69 @@ struct Server {
     key: String,
 }
 
+struct ModelFiles {
+    folder: PathBuf,
+    runner: PathBuf,
+    model: PathBuf,
+    projector: PathBuf,
+}
+
+impl ModelFiles {
+    fn in_folder(folder: PathBuf) -> Option<Self> {
+        let runner = folder.join("runtime/llama-server.exe");
+        let model = folder.join("models/SmolVLM2-500M-Video-Instruct-Q8_0.gguf");
+        let projector = folder.join("models/mmproj-SmolVLM2-500M-Video-Instruct-Q8_0.gguf");
+        let complete = [&runner, &model, &projector]
+            .into_iter()
+            .all(|path| path.is_file());
+        complete.then_some(Self {
+            folder,
+            runner,
+            model,
+            projector,
+        })
+    }
+}
+
+fn find_model(executable: &Path, development_folder: Option<PathBuf>) -> io::Result<ModelFiles> {
+    ModelFiles::in_folder(executable.with_file_name("GRID AI"))
+        .or_else(|| development_folder.and_then(ModelFiles::in_folder))
+        .ok_or_else(|| {
+            io::Error::other(
+                "GRID AI files are missing. Keep the GRID AI folder beside the executable.",
+            )
+        })
+}
+
+#[test]
+fn development_model_fallback_keeps_packaged_assets_first() -> io::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let packaged = fixture.path().join("GRID AI");
+    let development = fixture.path().join("development-assets");
+    let executable = fixture.path().join("GRID.exe");
+    let write_assets = |folder: &Path| -> io::Result<()> {
+        std::fs::create_dir_all(folder.join("runtime"))?;
+        std::fs::create_dir_all(folder.join("models"))?;
+        for file in [
+            "runtime/llama-server.exe",
+            "models/SmolVLM2-500M-Video-Instruct-Q8_0.gguf",
+            "models/mmproj-SmolVLM2-500M-Video-Instruct-Q8_0.gguf",
+        ] {
+            std::fs::write(folder.join(file), [])?;
+        }
+        Ok(())
+    };
+    assert!(find_model(&executable, None).is_err());
+    write_assets(&development)?;
+    assert_eq!(
+        find_model(&executable, Some(development.clone()))?.folder,
+        development
+    );
+    write_assets(&packaged)?;
+    assert_eq!(find_model(&executable, Some(development))?.folder, packaged);
+    Ok(())
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -121,13 +184,14 @@ impl Client {
             })
     }
 
-    pub(super) fn complete<T: DeserializeOwned>(
+    pub(super) fn complete(
         &self,
         prompt: &str,
-        data: Value,
-        schema: Value,
+        data: &Value,
         max_tokens: u32,
-    ) -> io::Result<T> {
+        temperature: f32,
+        progress: &mut dyn FnMut(f32) -> io::Result<()>,
+    ) -> io::Result<Option<String>> {
         let mut server = self
             .server
             .lock()
@@ -137,48 +201,51 @@ impl Client {
         {
             *server = None;
         }
+        progress(0.20)?;
         if server.is_none() {
             *server = Some(self.start()?);
         }
         let server = server.as_ref().unwrap();
+        progress(0.35)?;
         let body = serde_json::to_vec(&json!({
             "model": "grid-local",
-            "temperature": 0,
-            "stream": false,
+            "temperature": temperature, "top_k": 10,
+            "cache_prompt": false,
+            "stream": true,
             "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": prompt},
                 {"role": "user", "content": data}
             ],
-            "response_format": {"type": "json_schema", "json_schema": {"name": "grid_result", "schema": schema}}
+            "response_format": {"type":"json_schema","json_schema":{"name":"name","schema":{
+                "type":"object","properties":{"subject":{"type":"string","maxLength":48}},
+                "required":["subject"],"additionalProperties":false
+            }}}
         }))?;
-        let response: Value = serde_json::from_slice(&server.request(
-            "/v1/chat/completions",
-            Some(&body),
-            120_000,
-        )?)?;
-        let content = response["choices"][0]["message"]["content"]
-            .as_str()
-            .ok_or_else(|| io::Error::other("GRID AI returned an empty response."))?;
-        serde_json::from_str(content).map_err(io::Error::other)
+        let mut stream = NameStream::default();
+        server.request("/v1/chat/completions", Some(&body), 120_000, &mut |bytes| {
+            stream.feed(bytes)?;
+            // Measure generated characters against the bounded response size.
+            progress(0.40 + 0.54 * (stream.content.chars().count() as f32 / 64.0).min(1.0))
+        })?;
+        progress(0.96)?;
+        Ok(stream.subject())
     }
 
     fn start(&self) -> io::Result<Server> {
         let executable = std::env::current_exe()?;
+        let development_folder = if cfg!(debug_assertions) {
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../VLM/GRID AI"))
+        } else {
+            None
+        };
         #[cfg(test)]
-        let executable = self.test_executable.clone().unwrap_or(executable);
-        let bundle = executable.with_file_name("GRID AI");
-        let runner = bundle.join("runtime/llama-server.exe");
-        let model = bundle.join("models/SmolVLM2-500M-Video-Instruct-Q8_0.gguf");
-        let projector = bundle.join("models/mmproj-SmolVLM2-500M-Video-Instruct-Q8_0.gguf");
-        if ![&runner, &model, &projector]
-            .into_iter()
-            .all(|path| path.is_file())
-        {
-            return Err(io::Error::other(
-                "GRID AI files are missing. Extract the full GRID Windows package.",
-            ));
-        }
+        let model_files = match &self.test_executable {
+            Some(executable) => find_model(executable, None),
+            None => find_model(&executable, development_folder),
+        }?;
+        #[cfg(not(test))]
+        let model_files = find_model(&executable, development_folder)?;
         let mut secret = [0_u8; 24];
         let status = unsafe {
             BCryptGenRandom(
@@ -210,7 +277,7 @@ impl Client {
             state.handle = Some(Job::create()?);
         }
         drop(listener);
-        let mut command = Command::new(runner);
+        let mut command = Command::new(model_files.runner);
         for (key, _) in std::env::vars_os() {
             if key
                 .to_string_lossy()
@@ -220,12 +287,18 @@ impl Client {
                 command.env_remove(key);
             }
         }
+        let threads = if std::thread::available_parallelism().is_ok_and(|count| count.get() >= 8) {
+            4
+        } else {
+            2
+        };
+        let threads = threads.to_string();
         let child = command
-            .current_dir(&bundle)
+            .current_dir(&model_files.folder)
             .arg("-m")
-            .arg(model)
+            .arg(model_files.model)
             .arg("--mmproj")
-            .arg(projector)
+            .arg(model_files.projector)
             .args([
                 "--alias",
                 "grid-local",
@@ -239,15 +312,16 @@ impl Client {
                 "0",
                 "--no-mmproj-offload",
                 "-t",
-                "2",
+                &threads,
                 "-tb",
-                "2",
+                &threads,
                 "-np",
                 "1",
                 "-c",
                 "4096",
                 "--offline",
                 "--no-ui",
+                "--no-cache-prompt",
                 "--no-warmup",
                 "--no-context-shift",
             ])
@@ -271,7 +345,10 @@ impl Client {
                     "GRID AI stopped during startup ({status})."
                 )));
             }
-            if server.request("/health", None, 700).is_ok() {
+            if server
+                .request("/health", None, 700, &mut |_| Ok(()))
+                .is_ok()
+            {
                 return Ok(server);
             }
             std::thread::sleep(Duration::from_millis(250));
@@ -309,7 +386,13 @@ fn checked(status: i32) -> io::Result<()> {
 }
 
 impl Server {
-    fn request(&self, path: &str, body: Option<&[u8]>, receive_ms: i32) -> io::Result<Vec<u8>> {
+    fn request(
+        &self,
+        path: &str,
+        body: Option<&[u8]>,
+        receive_ms: i32,
+        consume: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let method = wide(if body.is_some() { "POST" } else { "GET" });
         let body = body.unwrap_or_default();
         let headers = wide(&format!(
@@ -372,7 +455,7 @@ impl Server {
             if status != 200 {
                 return Err(io::Error::other(format!("GRID AI returned HTTP {status}.")));
             }
-            let mut response = Vec::new();
+            let mut received = 0;
             let mut chunk = [0_u8; 8192];
             loop {
                 let mut read = 0;
@@ -383,13 +466,75 @@ impl Server {
                     &mut read,
                 ))?;
                 if read == 0 {
-                    return Ok(response);
+                    return Ok(());
                 }
-                if response.len() + read as usize > 256 * 1024 {
+                received += read as usize;
+                if received > 256 * 1024 {
                     return Err(io::Error::other("GRID AI response is too large."));
                 }
-                response.extend_from_slice(&chunk[..read as usize]);
+                consume(&chunk[..read as usize])?;
             }
         }
     }
+}
+
+#[derive(Default)]
+struct NameStream {
+    pending: Vec<u8>,
+    content: String,
+    finished: bool,
+}
+
+impl NameStream {
+    fn feed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+            self.pending.extend_from_slice(part);
+            if part.last() != Some(&b'\n') {
+                continue;
+            }
+            if let Some(data) = self.pending.strip_prefix(b"data:") {
+                let data = data.trim_ascii();
+                if data != b"[DONE]" {
+                    let event: Value = serde_json::from_slice(data).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "AI reply was interrupted. Try again.",
+                        )
+                    })?;
+                    let choice = &event["choices"][0];
+                    if let Some(text) = choice["delta"]["content"].as_str() {
+                        self.content.push_str(text);
+                    }
+                    if choice["finish_reason"] == "stop" {
+                        self.finished = true;
+                    }
+                }
+            }
+            self.pending.clear();
+        }
+        Ok(())
+    }
+
+    fn subject(&self) -> Option<String> {
+        if !self.finished {
+            return None;
+        }
+        let value: Value = serde_json::from_str(&self.content).ok()?;
+        value["subject"].as_str().map(str::to_owned)
+    }
+}
+
+#[test]
+fn fragmented_reply_requires_a_complete_name() {
+    let mut stream = NameStream::default();
+    for (text, finish) in [("{\"subject\":\"café", None), (" menu\"}", Some("stop"))] {
+        let event = json!({"choices":[{"delta":{"content":text},"finish_reason":finish}]});
+        for byte in format!("data: {event}\r\n\r\n").bytes() {
+            stream.feed(&[byte]).unwrap();
+        }
+        assert_eq!(stream.subject().is_some(), finish.is_some());
+    }
+    assert_eq!(stream.subject().unwrap(), "café menu");
+    stream.content.pop();
+    assert!(stream.subject().is_none());
 }

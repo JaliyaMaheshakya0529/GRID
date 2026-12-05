@@ -4,7 +4,7 @@ pub(super) struct Preferences {
     filter: String,
     original_focus: Option<egui::Id>,
     initial: bool,
-    show_imports: bool,
+    shortcuts: bool,
 }
 
 #[test]
@@ -108,7 +108,10 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Box select on empty canvas",
                 "Left-drag / Ctrl+Shift+left-drag to add",
             ),
-            ("Pan the canvas", "Two-finger scroll / Middle-drag / Alt+arrow"),
+            (
+                "Pan the canvas",
+                "Two-finger scroll / Middle-drag / Alt+arrow",
+            ),
             ("Zoom in / out", "Pinch / Ctrl+scroll / + or = / −"),
             ("Connect files", "Shift+left-drag"),
             ("Cut crossed connections", "Ctrl+left-drag"),
@@ -149,7 +152,7 @@ impl Grid {
             filter: String::new(),
             original_focus: ctx.memory(|m| m.focused()),
             initial: true,
-            show_imports: false,
+            shortcuts: false,
         });
     }
 
@@ -160,6 +163,7 @@ impl Grid {
         let theme = self.theme;
         let mut mode = theme.mode;
         let mut group_imports = !self.settings.disable_import_groups;
+        let mut review_names = self.settings.review_ai_names;
         let mut rename_imports = self.settings.auto_rename_imports;
         let viewport = ctx.content_rect().size();
         let frame = design::dialog_frame(theme);
@@ -178,25 +182,13 @@ impl Grid {
                 let close =
                     design::dialog_header(ui, theme, "Preferences", "Close preferences", true);
                 let initial = state.initial;
-                ui.horizontal(|ui| {
-                    ui.strong("Appearance");
-                    let dark = ui.selectable_value(&mut mode, Mode::Dark, "Dark");
-                    let light = ui.selectable_value(&mut mode, Mode::Light, "Light");
-                    if state.initial && ui.is_visible() {
-                        state.initial = false;
-                        if mode == Mode::Dark {
-                            dark.request_focus();
-                        } else {
-                            light.request_focus();
-                        }
-                    }
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut state.shortcuts, false, "General");
+                    ui.selectable_value(&mut state.shortcuts, true, "Keyboard shortcuts");
+
                 });
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut state.show_imports, false, "Keyboard shortcuts");
-                    ui.selectable_value(&mut state.show_imports, true, "Imports");
-                });
-                if state.show_imports {
+                if !state.shortcuts {
                     let height = (content_size.y - (ui.next_widget_position().y - top)).max(36.);
                     egui::ScrollArea::vertical()
                         .id_salt("import-options")
@@ -204,11 +196,29 @@ impl Grid {
                         .min_scrolled_height(height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.checkbox(&mut group_imports, "Group new imports by file type");
-                            ui.checkbox(
-                                &mut rename_imports,
-                                "Automatically rename new imports with GRID AI",
-                            );
+                            ui.label(design::heading(theme, "Appearance", 16.));
+                            ui.horizontal(|ui| {
+                                let dark = ui.selectable_value(&mut mode, Mode::Dark, "Dark");
+                                let light = ui.selectable_value(&mut mode, Mode::Light, "Light");
+                                if state.initial && ui.is_visible() {
+                                    state.initial = false;
+                                    (if mode == Mode::Dark {dark} else {light}).request_focus();
+                                }
+                            });
+                            ui.add_space(10.);
+                            ui.separator();
+                            ui.label(design::heading(theme, "Sidebar renaming", 16.));
+                            ui.checkbox(&mut review_names, "Review AI names before applying");
+                            ui.colored_label(theme.muted, "When off, the sparkle renames the file as soon as generation finishes.");
+                            ui.add_space(10.);
+                            ui.separator();
+                            ui.label(design::heading(theme, "New imports", 16.));
+                            ui.checkbox(&mut rename_imports, "Rename with local AI");
+                            ui.colored_label(theme.muted, "Use file contents to name incoming files.");
+                            ui.add_space(8.);
+                            ui.checkbox(&mut group_imports, "Group cards by file type");
+                            ui.colored_label(theme.muted, "Groups affect the canvas only. Use Rearrange items to sort files into folders.");
+
                         });
                     return close.clicked();
                 }
@@ -287,9 +297,11 @@ impl Grid {
         if mode != theme.mode {
             self.set_appearance(mode, ctx);
         }
-        if group_imports == self.settings.disable_import_groups
+        if review_names != self.settings.review_ai_names
+            || group_imports == self.settings.disable_import_groups
             || rename_imports != self.settings.auto_rename_imports
         {
+            self.settings.review_ai_names = review_names;
             self.settings.disable_import_groups = !group_imports;
             self.settings.auto_rename_imports = rename_imports;
             self.save_settings();

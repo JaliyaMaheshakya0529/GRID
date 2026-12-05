@@ -200,7 +200,6 @@ impl Grid {
             && self.drop_choice.is_none()
             && !self.search
             && self.preferences.is_none()
-            && self.ai_review.is_none()
             && self.quick_preview.is_none()
             && self.deletion.is_none()
             && self.new_project.is_none()
