@@ -1,6 +1,6 @@
 use super::{Active, Card, Theme, design, egui};
 use egui::{Rect, Sense, Stroke, StrokeKind, Vec2, vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct GroupBounds {
     pub frame: Rect,
@@ -58,12 +58,60 @@ impl Active {
             .find(|name| self.layout.folders.iter().all(|group| group.name != *name))
             .unwrap();
         self.layout.folders.push(super::storage::VirtualFolder {
+            import_category: None,
             name,
             expanded: true,
             members,
         });
         self.history.groups(&before, &self.layout.folders);
         self.mark_edited(ctx);
+    }
+
+    pub(super) fn group_imports(&mut self, ctx: &egui::Context, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let before = self.layout.folders.clone();
+        let mut grouped: HashSet<_> = before.iter().flat_map(|group| group.members.iter().copied()).collect();
+        let mut changed = false;
+        for id in ids.iter().copied() {
+            let Some(card) = self.by_id.get(&id).map(|index| &self.layout.cards[*index])
+                .filter(|card| card.present) else { continue };
+            if !grouped.insert(id) {
+                continue;
+            }
+            let category = super::storage::category(&card.path);
+            if let Some(group) = self.layout.folders.iter_mut()
+                .find(|group| group.import_category.as_deref() == Some(category))
+            {
+                group.members.insert(id);
+            } else {
+                self.layout.folders.push(super::storage::VirtualFolder {
+                    name: category.into(),
+                    expanded: true,
+                    members: [id].into(),
+                    import_category: Some(category.into()),
+                });
+            }
+            changed = true;
+        }
+        if changed {
+            self.history.groups(&before, &self.layout.folders);
+            self.mark_edited(ctx);
+        }
+    }
+
+    pub(super) fn group_pending_imports(&mut self, ctx: &egui::Context) {
+        if !self.scanned || self.layout.pending_import_groups.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.layout.pending_import_groups);
+        let mut ids: Vec<_> = paths.iter()
+            .filter_map(|path| self.by_path.get(path).map(|index| self.layout.cards[*index].id))
+            .collect();
+        ids.sort_unstable();
+        self.group_imports(ctx, &ids);
+        self.mark_dirty(ctx);
     }
 
     pub(super) fn expand_group_for(&mut self, id: u64, ctx: &egui::Context) {

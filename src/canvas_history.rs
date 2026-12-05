@@ -35,7 +35,7 @@ struct Action {
 }
 
 fn same_group(a: &VirtualFolder, b: &VirtualFolder) -> bool {
-    a.name == b.name && a.members == b.members
+    a.name == b.name && a.members == b.members && a.import_category == b.import_category
 }
 
 fn wire_key(wire: &Wire) -> (u64, u64) {

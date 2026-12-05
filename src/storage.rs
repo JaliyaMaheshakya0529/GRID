@@ -23,6 +23,8 @@ pub struct VirtualFolder {
     pub name: String,
     pub expanded: bool,
     pub members: HashSet<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_category: Option<String>,
 }
 
 pub const METADATA_TEMP_PREFIX: &str = ".grid-metadata-";
@@ -32,6 +34,8 @@ pub const METADATA_TEMP_PREFIX: &str = ".grid-metadata-";
 pub struct Settings {
     pub appearance: crate::theme::Mode,
     pub canvas_titles_only: bool,
+    pub auto_rename_imports: bool,
+    pub disable_import_groups: bool,
     pub version: u32,
     pub projects: Vec<Project>,
     pub active_project: Option<String>,
@@ -98,6 +102,8 @@ pub struct Layout {
     pub next_id: u64,
     pub pan: [f32; 2],
     pub zoom: Option<f32>,
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
+    pub pending_import_groups: HashSet<PathBuf>,
     #[serde(flatten)]
     pub visibility: FileVisibility,
 }
@@ -281,12 +287,17 @@ pub fn extension(path: &Path) -> String {
 }
 
 pub fn category(path: &Path) -> &'static str {
-    match extension(path).as_str() {
+    let extension = extension(path);
+    if super::document_preview::office_format(&extension) {
+        return "Documents";
+    }
+    match extension.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "tiff" | "tif" | "bmp" | "ico"
         | "avif" => "Images",
         "mov" | "mp4" | "mkv" | "avi" | "webm" | "mxf" | "m4v" => "Video",
         "wav" | "mp3" | "aac" | "flac" | "ogg" | "m4a" | "aiff" => "Audio",
-        "pdf" | "doc" | "docx" | "xlsx" | "pptx" | "odt" => "Documents",
+        "pdf" | "doc" | "xls" | "ppt" | "odt" | "ods" | "odp" | "rtf" | "txt" | "md"
+        | "markdown" | "csv" | "tsv" | "rst" => "Documents",
         "blend" | "fbx" | "obj" | "glb" | "gltf" | "stl" => "3D",
         "psd" | "psb" | "ai" | "aseprite" | "xcf" | "kra" => "Design",
         "zip" | "7z" | "rar" | "gz" | "tar" => "Archives",
@@ -459,7 +470,7 @@ pub enum Imported {
 }
 
 pub fn import(project: &Project, source: &Path) -> io::Result<Imported> {
-    import_file(project, source, None)
+    import_file(project, source, None, None)
 }
 
 pub fn copy_into_project(
@@ -467,13 +478,14 @@ pub fn copy_into_project(
     source: &Path,
     visibility: &FileVisibility,
 ) -> io::Result<Imported> {
-    import_file(project, source, Some(visibility))
+    import_file(project, source, Some(visibility), None)
 }
 
-fn import_file(
+pub(super) fn import_file(
     project: &Project,
     source: &Path,
     copy: Option<&FileVisibility>,
+    name: Option<&std::ffi::OsStr>,
 ) -> io::Result<Imported> {
     if !source.is_file() {
         return Err(io::Error::new(
@@ -495,7 +507,7 @@ fn import_file(
         Err(_) => root.join("Imports").join(category(&source)),
     };
     ensure_folder(&root, &folder)?;
-    copy_to_folder(&root, &folder, &source, copy)
+    copy_to_folder(&root, &folder, &source, copy, name)
 }
 
 pub fn ensure_folder(root: &Path, folder: &Path) -> io::Result<()> {
@@ -536,19 +548,21 @@ fn copy_to_folder(
     folder: &Path,
     source: &Path,
     copy: Option<&FileVisibility>,
+    name: Option<&std::ffi::OsStr>,
 ) -> io::Result<Imported> {
     let mut staged: Option<tempfile::NamedTempFile> = None;
-    let original = source
-        .file_name()
+    let original = name
+        .or_else(|| source.file_name())
         .ok_or_else(|| io::Error::other("Missing file name"))?;
-    let stem = source.file_stem().unwrap_or(original);
+    let named = Path::new(original);
+    let stem = named.file_stem().unwrap_or(original);
     let mut counter = 1;
     loop {
         let mut name = original.to_os_string();
         if counter > 1 {
             name = stem.to_os_string();
             name.push(format!(" ({counter})"));
-            if let Some(ext) = source.extension() {
+            if let Some(ext) = named.extension() {
                 name.push(".");
                 name.push(ext);
             }
@@ -704,7 +718,7 @@ mod tests {
             ("art.psd", "Design"),
             ("vector.ai", "Design"),
             ("files.zip", "Archives"),
-            ("readme.md", "Unsorted"),
+            ("readme.md", "Documents"),
         ] {
             let source = downloads.path().join(name);
             fs::write(&source, name)?;

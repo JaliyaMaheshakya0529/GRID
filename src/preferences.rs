@@ -4,6 +4,7 @@ pub(super) struct Preferences {
     filter: String,
     original_focus: Option<egui::Id>,
     initial: bool,
+    show_imports: bool,
 }
 
 #[test]
@@ -148,6 +149,7 @@ impl Grid {
             filter: String::new(),
             original_focus: ctx.memory(|m| m.focused()),
             initial: true,
+            show_imports: false,
         });
     }
 
@@ -157,6 +159,8 @@ impl Grid {
         };
         let theme = self.theme;
         let mut mode = theme.mode;
+        let mut group_imports = !self.settings.disable_import_groups;
+        let mut rename_imports = self.settings.auto_rename_imports;
         let viewport = ctx.content_rect().size();
         let frame = design::dialog_frame(theme);
         let content_size = (viewport - egui::vec2(40., 40.) - frame.total_margin().sum())
@@ -188,7 +192,26 @@ impl Grid {
                     }
                 });
                 ui.separator();
-                ui.label(design::heading(theme, "Keyboard shortcuts", 17.));
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut state.show_imports, false, "Keyboard shortcuts");
+                    ui.selectable_value(&mut state.show_imports, true, "Imports");
+                });
+                if state.show_imports {
+                    let height = (content_size.y - (ui.next_widget_position().y - top)).max(36.);
+                    egui::ScrollArea::vertical()
+                        .id_salt("import-options")
+                        .max_height(height)
+                        .min_scrolled_height(height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.checkbox(&mut group_imports, "Group new imports by file type");
+                            ui.checkbox(
+                                &mut rename_imports,
+                                "Automatically rename new imports with GRID AI",
+                            );
+                        });
+                    return close.clicked();
+                }
                 let filter =
                     design::text_field(ui, theme, &mut state.filter, "Filter by action or key");
                 ui.add_space(4.);
@@ -263,6 +286,13 @@ impl Grid {
         }
         if mode != theme.mode {
             self.set_appearance(mode, ctx);
+        }
+        if group_imports == self.settings.disable_import_groups
+            || rename_imports != self.settings.auto_rename_imports
+        {
+            self.settings.disable_import_groups = !group_imports;
+            self.settings.auto_rename_imports = rename_imports;
+            self.save_settings();
         }
     }
 }

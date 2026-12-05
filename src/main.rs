@@ -11,6 +11,8 @@ mod deletion;
 mod design;
 mod document_preview;
 mod edit;
+mod grid_ai;
+mod grid_ai_runtime;
 mod import_history;
 mod inspector;
 mod keyboard;
@@ -54,6 +56,8 @@ type ImportResult = (
     String,
     Vec<(PathBuf, std::io::Result<storage::Imported>)>,
     [f32; 2],
+    bool,
+    Option<String>,
 );
 
 fn main() -> eframe::Result {
@@ -499,6 +503,8 @@ struct Grid {
     theme: Theme,
     logo: egui::TextureHandle,
     preferences: Option<preferences::Preferences>,
+    ai_runtime: grid_ai_runtime::Runtime,
+    ai_review: Option<grid_ai::Review>,
     settings: Settings,
     active: Option<Active>,
     project_histories: HashMap<String, canvas_history::History>,
@@ -596,6 +602,8 @@ impl Grid {
             theme,
             logo,
             preferences: None,
+            ai_runtime: Default::default(),
+            ai_review: None,
             settings,
             active: None,
             project_histories: HashMap::new(),
@@ -821,6 +829,8 @@ impl Grid {
         let visibility = active.layout.visibility.clone();
         let paste_visibility = copy.then(|| visibility.clone());
         let repaint = ctx.clone();
+        let ai = self.settings.auto_rename_imports.then(|| self.ai_runtime.client());
+        let group_imports = !self.settings.disable_import_groups;
         let (sender, receiver) = mpsc::channel();
         let known_files: Vec<_> = active.by_path.keys().cloned().collect();
         let conflicts = std::sync::Arc::downgrade(&self.conflicts);
@@ -836,6 +846,7 @@ impl Grid {
             static TRANSFER: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _guard = TRANSFER.lock().unwrap_or_else(|p| p.into_inner());
             let mut journal_failed = false;
+            let mut ai_error = None;
             let results = paths
                 .into_iter()
                 .map(|path| {
@@ -925,20 +936,27 @@ impl Grid {
                                     organization::Decision::Both
                                         if relative.is_some() || !moving =>
                                     {
-                                        return storage::copy_into_project(
-                                            &project,
-                                            &path,
-                                            &Default::default(),
-                                        );
+                                        return if let Some(name) = ai.as_ref().and_then(|client| {
+                                            grid_ai::import_name(client, &path, &mut ai_error)
+                                        }) {
+                                            storage::import_file(&project, &path, Some(&Default::default()), Some(&name))
+                                        } else {
+                                            storage::copy_into_project(&project, &path, &Default::default())
+                                        };
                                     }
                                     organization::Decision::Both => {}
                                 }
                             }
                         }
+                        let name = ai.as_ref().and_then(|client| {
+                            grid_ai::import_name(client, &path, &mut ai_error)
+                        });
                         if moving {
-                            organization::move_item(&project, &path, false)
+                            organization::move_named_item(&project, &path, false, name.as_deref())
                         } else if path.is_dir() {
                             organization::copy_folder(&project, &path)
+                        } else if let Some(name) = name.as_deref() {
+                            storage::import_file(&project, &path, paste_visibility.as_ref(), Some(name))
                         } else if let Some(visibility) = &paste_visibility {
                             storage::copy_into_project(&project, &path, visibility)
                         } else {
@@ -963,11 +981,15 @@ impl Grid {
                 eprintln!("Could not finish import history: {error}");
             }
             drop(batch);
-            let _ = sender.send((project.id, results, point));
+            let _ = sender.send((project.id, results, point, group_imports, ai_error));
             repaint.request_repaint();
         });
         self.imports.push(receiver);
-        self.status = format!("Importing {count} file(s)");
+        self.status = if self.settings.auto_rename_imports {
+            format!("Importing {count} file(s) with local AI renaming")
+        } else {
+            format!("Importing {count} file(s)")
+        };
     }
 
     fn finish_imports(&mut self, ctx: &egui::Context) {
@@ -980,7 +1002,7 @@ impl Grid {
             Err(mpsc::TryRecvError::Empty) => true,
             Err(mpsc::TryRecvError::Disconnected) => false,
         });
-        for (project, results, point) in ready {
+        for (project, results, point, group_imports, ai_error) in ready {
             if !self
                 .active
                 .as_ref()
@@ -999,6 +1021,9 @@ impl Grid {
                         {
                             changed |= layout.visibility.restore_file(path);
                         }
+                        if group_imports && let Ok(storage::Imported::Added(path)) = result {
+                            changed |= layout.pending_import_groups.insert(path.clone());
+                        }
                     }
                     if changed {
                         storage::save(&layout_path, &layout)?;
@@ -1013,6 +1038,7 @@ impl Grid {
             }
             let mut details = Vec::new();
             let mut highlight = Vec::new();
+            let mut group_ids = Vec::new();
             for (i, (source, result)) in results.into_iter().enumerate() {
                 let (path, added, replaced) = match result {
                     Ok(storage::Imported::Existing(path)) => (path, false, false),
@@ -1055,6 +1081,9 @@ impl Grid {
                 ]);
                 active.add_file(path.clone(), position);
                 let id = active.layout.cards[active.by_path[&path]].id;
+                if group_imports && added {
+                    group_ids.push(id);
+                }
                 let restored = unhidden || was_missing;
                 if added || restored || replaced {
                     active.mark_edited(ctx);
@@ -1079,11 +1108,17 @@ impl Grid {
                 };
                 details.push(format!("{message} {}", path.display()));
             }
+            if let Some(active) = &mut self.active {
+                active.group_imports(ctx, &group_ids);
+            }
             if let Some(&first) = highlight.first() {
                 self.select_card(first, true, false);
                 if let Some(active) = &mut self.active {
                     active.selection.extend(highlight);
                 }
+            }
+            if let Some(error) = ai_error {
+                details.push(format!("AI renaming paused for this import. Original names used for remaining files. {error}"));
             }
             self.status = details.join("  •  ");
         }
@@ -1117,6 +1152,7 @@ impl Grid {
             if let Some(message) = active.update_files(ctx) {
                 self.status = message;
             }
+            active.group_pending_imports(ctx);
             if std::mem::take(&mut active.reset_previews) {
                 active.changed_previews.clear();
                 self.thumbnails.invalidate(&active.project.root);
@@ -1269,6 +1305,7 @@ impl Grid {
         let mut selected = None;
         let mut open = None;
         let mut deletion = None;
+        let mut ai_rename = None;
         egui::ScrollArea::vertical()
             .id_salt(if focus { "search_rows" } else { "file_rows" })
             .max_height(if focus { 285.0 } else { f32::INFINITY })
@@ -1313,6 +1350,10 @@ impl Grid {
                             if card.present {
                                 if design::menu_action(ui, theme, design::Icon::Open, "Open file") {
                                     open = Some(active.project.root.join(&card.path));
+                                }
+                                if ui.button("Rename with AI").clicked() {
+                                    ai_rename = Some(card.id);
+                                    ui.close();
                                 }
                                 ui.separator();
                             }
@@ -1388,6 +1429,9 @@ impl Grid {
             });
         if deletion.is_some() {
             self.deletion = deletion;
+        }
+        if let Some(id) = ai_rename {
+            self.ai_rename(id, ui.ctx());
         }
         if let Some(id) = selected {
             self.select_card(id, focus, !focus && keyboard::toggle_selection(ui.ctx()));
@@ -2069,6 +2113,8 @@ impl Grid {
         });
         let mut drag_selection = None;
         let mut group_selection_from = None;
+        let mut ai_rename_from = None;
+        let mut ai_auto_wire = false;
         let mut delete_card = None;
         let mut open = None;
         let preview = self.wire_gesture.preview();
@@ -2192,6 +2238,14 @@ impl Grid {
                         && design::menu_action(ui, theme, design::Icon::Open, "Open file")
                     {
                         open = Some(path.clone());
+                    }
+                    if card.present && ui.button("Rename with AI").clicked() {
+                        ai_rename_from = Some(card.id);
+                        ui.close();
+                    }
+                    if active.selection.len() >= 2 && ui.button("AI Auto-Wire").clicked() {
+                        ai_auto_wire = true;
+                        ui.close();
                     }
                     if ui
                         .add(egui::Button::new("Group on canvas").shortcut_text("Ctrl+G"))
@@ -2482,6 +2536,15 @@ impl Grid {
                 active.pending_scan.is_some(),
                 self.imports.is_empty() && self.deletion.is_none() && self.new_project.is_none(),
             );
+
+        if let Some(id) = ai_rename_from {
+            self.ai_rename(id, ctx);
+            return;
+        }
+        if ai_auto_wire {
+            self.ai_auto_wire(ctx);
+            return;
+        }
         if !self.picker_import.is_empty() {
             let position = if active.layout.cards.is_empty() {
                 vec2(32.0, 32.0)
@@ -2819,6 +2882,7 @@ impl eframe::App for Grid {
         self.delete_dialog(ctx);
         self.show_quick_preview(ctx);
         self.preferences_dialog(ctx);
+        self.ai_dialog(ctx);
         self.import_history_dialog(ctx);
         self.relink_dialog(ctx);
         self.save_recovery_ui(ctx);
@@ -3364,6 +3428,8 @@ mod tests {
                     Ok(storage::Imported::Existing("notes.txt".into())),
                 )],
                 [0., 0.],
+                true,
+                None,
             ))
             .unwrap();
         grid.imports.push(receiver);
@@ -3382,7 +3448,7 @@ mod tests {
     {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("project");
-        let imports = root.join("Imports/Unsorted");
+        let imports = root.join("Imports/Documents");
         fs::create_dir_all(&imports)?;
         let source = temp.path().join("notes.txt");
         let existing = imports.join("notes.txt");
@@ -3395,9 +3461,9 @@ mod tests {
         let mut grid = Grid::open(data.clone(), &ctx, Instant::now())?;
         grid.add_project(root.clone(), false, &ctx);
         let active = grid.active.as_mut().unwrap();
-        let existing_path = Path::new("Imports/Unsorted/notes.txt");
-        let missing_path = Path::new("Imports/Unsorted/missing.txt");
-        active.layout.visibility.hide("Imports/Unsorted".into());
+        let existing_path = Path::new("Imports/Documents/notes.txt");
+        let missing_path = Path::new("Imports/Documents/missing.txt");
+        active.layout.visibility.hide("Imports/Documents".into());
         active.layout.visibility.hide(missing_path.to_owned());
         let layout_path = data
             .join("layouts")
@@ -3422,7 +3488,7 @@ mod tests {
         let reopened: Layout = storage::load(&layout_path)?;
         assert!(!reopened.is_hidden(existing_path));
         assert!(!reopened.is_hidden(missing_path));
-        assert!(reopened.is_hidden(Path::new("Imports/Unsorted/still-hidden.txt")));
+        assert!(reopened.is_hidden(Path::new("Imports/Documents/still-hidden.txt")));
         Ok(())
     }
 
@@ -3592,7 +3658,7 @@ fn duplicate_transfer_waits_for_choice() -> std::io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let ctx = egui::Context::default();
     let root = tmp.path().join("project");
-    let folder = root.join("Imports/Unsorted");
+    let folder = root.join("Imports/Documents");
     fs::create_dir_all(&folder)?;
     let source = tmp.path().join("duplicate.txt");
     let dest = folder.join("duplicate.txt");

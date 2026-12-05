@@ -33,6 +33,15 @@ pub fn move_item(
     source: &Path,
     rearrange: bool,
 ) -> io::Result<storage::Imported> {
+    move_named_item(project, source, rearrange, None)
+}
+
+pub(super) fn move_named_item(
+    project: &Project,
+    source: &Path,
+    rearrange: bool,
+    name: Option<&std::ffi::OsStr>,
+) -> io::Result<storage::Imported> {
     if fs::symlink_metadata(source)?.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("Move linked items in Explorer"));
     }
@@ -50,8 +59,7 @@ pub fn move_item(
         project,
         &source,
         &folder,
-        source
-            .file_name()
+        name.or_else(|| source.file_name())
             .ok_or_else(|| io::Error::other("Missing file name"))?,
     )
 }
@@ -507,6 +515,7 @@ impl Grid {
                     folder.members.extend(ids);
                 } else {
                     layout.folders.push(storage::VirtualFolder {
+                        import_category: None,
                         name: category.into(),
                         expanded: false,
                         members: ids,
