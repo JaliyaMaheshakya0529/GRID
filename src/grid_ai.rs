@@ -277,18 +277,16 @@ pub(super) fn import_name(
     client: &Client,
     source: &Path,
     status: &mut Option<String>,
-    mut progress: impl FnMut(f32),
+    mut progress: impl FnMut(f32) -> io::Result<()>,
 ) -> Option<OsString> {
     if status.is_some() {
         return None;
     }
     let before = ordinary_stamp(source)?;
-    match suggestion(client, source, &mut |fraction| {
-        progress(fraction);
-        Ok(())
-    }) {
+    match suggestion(client, source, &mut progress) {
         Ok(Some(stem)) if ordinary_stamp(source) == Some(before) => filename(source, &stem, 1).ok(),
         Ok(_) => None,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
         Err(error) => {
             *status = Some(error.to_string());
             None
@@ -612,6 +610,7 @@ impl Grid {
             };
             icon.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
             let color = theme.accent;
+            ui.painter().rect_filled(icon.rect.shrink(2.), 7, theme.card);
             if icon.hovered() || icon.has_focus() {
                 ui.painter()
                     .rect_filled(icon.rect, 6, theme.input.lerp_to_gamma(color, 0.18));
@@ -628,9 +627,13 @@ impl Grid {
                 ui.painter().rect_filled(egui::Rect::from_center_size(center, egui::Vec2::splat(10.)), 2, color);
             } else {
                 for (p, r) in [(center - egui::vec2(2., 0.), 8.), (center + egui::vec2(6., -6.), 3.)] {
-                    let points = (0..8).map(|i| p + egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4)
-                        * if i % 2 == 0 {r} else {r * 0.32}).collect();
-                    ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
+                    // Join four convex petals at the center so the concave star tessellates correctly.
+                    for i in 0..4 {
+                        let a = egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_2);
+                        let b = egui::vec2(-a.y, a.x);
+                        let tip = p + a * r;
+                        ui.painter().add(egui::Shape::convex_polygon(vec![p, p + (a-b)*r*0.23, tip, p + (a+b)*r*0.23], color, egui::Stroke::NONE));
+                    }
                 }
             }
             let clicked = icon.on_hover_text(hint).clicked();

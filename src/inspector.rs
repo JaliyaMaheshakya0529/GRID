@@ -4,10 +4,12 @@ use super::{
 use crate::motion::Motion;
 use std::collections::HashSet;
 
-pub const GUTTER: f32 = 14.0;
+pub const GUTTER: f32 = 6.;
+const PADDING: f32 = 14.;
 
 pub fn width(content: egui::Rect) -> f32 {
-    (content.width() * 0.52).clamp(208.0, 300.0)
+    (content.width() * 0.42).clamp(216., 300.)
+        .min((content.width() - 2. * GUTTER).max(36.))
 }
 
 pub(super) fn input_bounds(
@@ -19,7 +21,7 @@ pub(super) fn input_bounds(
     let position = ctx
         .data(|data| data.get_temp::<Motion>(id))
         .map_or(0.0, |motion| motion.position);
-    (selected || position > 0.0).then(|| panel_rect(content, position))
+    (selected || position > 0.).then(|| panel_rect(content, position))
 }
 
 impl Grid {
@@ -88,7 +90,7 @@ impl Grid {
                 }
                 if selected && t > 0.48 {
                     // Lay out at final width while the shell grows, avoiding text reflow.
-                    let inner = full.shrink(13.);
+                    let inner = full.shrink(PADDING);
                     let mut body = ui.new_child(
                         egui::UiBuilder::new()
                             .id_salt("body")
@@ -103,9 +105,14 @@ impl Grid {
                     }
                     egui::ScrollArea::vertical()
                         .id_salt(("details", self.active.as_ref().unwrap().selected))
-                        .max_height(inner.height())
-                        .auto_shrink([false, false])
-                        .show(&mut body, |ui| self.file_details(ui, theme));
+                        .max_height(full.shrink(PADDING).height().max(1.))
+                        .auto_shrink([false, true])
+                        .show(&mut body, |ui| {
+                            ui.spacing_mut().item_spacing = vec2(8., 8.);
+                            ui.spacing_mut().interact_size.y = 34.;
+                            self.file_details(ui, theme);
+                        });
+
                 }
             });
     }
@@ -179,16 +186,17 @@ impl Grid {
             )
             .on_hover_text(relative.display().to_string());
         }
-        ui.add_space(4.0);
-        if present && !self.editing_name(id) && ui.button("Rename").on_hover_text("Rename file (F2)").clicked() {
-            self.ai_rename(id, ui.ctx());
-        }
+        ui.add_space(2.);
         self.rename_editor(ui, id);
-        if present && !self.editing_name(id)
+        let editing = self.editing_name(id);
+        let mut rename = false;
+        if present && !editing
             && let Some(texture) = self.thumbnails.visible(path.clone(), super::ThumbnailSize::Compact)
         {
-            let (rect, preview) = ui.allocate_exact_size(vec2(ui.available_width(), 104.), egui::Sense::click());
-            super::preview::paint(ui.painter(), rect, &texture, 1., 0.);
+            let height = (ui.available_width() * 0.46).clamp(70., 118.);
+            let (rect, preview) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
+            ui.painter().rect_filled(rect, 8, theme.card);
+            super::preview::paint(ui.painter(), rect.shrink(6.), &texture, 1., 0.);
             if preview.on_hover_text("Preview file (Space)").clicked() {
                 self.quick_preview = Some(id);
             }
@@ -200,6 +208,9 @@ impl Grid {
                     if let Err(error) = open_file(&path) {
                         self.status = error;
                     }
+                }
+                if !editing && ui.add(design::secondary("Rename")).on_hover_text("Rename (F2)").clicked() {
+                    rename = true;
                 }
                 if design::chrome_button(
                     ui,
@@ -230,7 +241,11 @@ impl Grid {
                 self.list = false;
             }
         });
-        ui.add_space(4.0);
+        if rename {
+            self.ai_rename(id, ui.ctx());
+        }
+        self.selection_actions(ui, theme);
+        ui.add_space(2.);
         ui.separator();
         let active = self.active.as_mut().unwrap();
         ui.label(design::heading(theme, "Connections", 15.0));
@@ -250,7 +265,6 @@ impl Grid {
             self.center_on = Some(other);
             self.list = false;
         }
-        self.selection_actions(ui, theme);
     }
 
     fn selection_actions(&mut self, ui: &mut egui::Ui, theme: Theme) {
@@ -261,54 +275,43 @@ impl Grid {
         let mut action = None;
         ui.separator();
         ui.label(design::heading(theme, "Groups", 15.));
-        if ui.button("Create group").clicked() {
-            action = Some(Action::Group(card.id));
-        }
         let groups = &active.layout.folders;
         if groups.iter().any(|g| !ids.is_subset(&g.members)) {
             egui::ComboBox::from_id_salt("group-destination")
                 .width(ui.available_width())
                 .selected_text("Move to group…")
                 .show_ui(ui, |ui| {
-                    for (index, group) in groups.iter().enumerate() {
-                        if !ids.is_subset(&group.members)
-                            && ui.add(egui::Button::new(&group.name).truncate()).on_hover_text(&group.name).clicked()
-                        {
-                            action = Some(Action::Transfer(ids.clone(), Some(index)));
-                            ui.close();
-                        }
-                    }
+                    action = super::workspace::group_destinations(ui, active, ids);
                 });
         }
-        if groups.iter().any(|g| !ids.is_disjoint(&g.members))
-            && ui.button("Remove from group").clicked() {
-            action = Some(Action::Transfer(ids.clone(), None));
-        }
-        ui.separator();
-        if ids.len() == 1 {
-            let recycle = if ui.add(design::danger(theme, "Remove from GRID")).clicked() {
-                Some(false)
-            } else if card.present && ui.add(design::danger(theme, "Delete file")).clicked() {
-                Some(true)
-            } else { None };
-            if let Some(recycle) = recycle {
-                action = Some(Action::Delete(super::Deletion::new(super::DeleteTarget::Item {
-                    project: active.project.clone(), path: card.path.clone(), folder: false,
-                }, recycle)));
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(design::secondary("Create group")).clicked() {
+                action = Some(Action::Group(card.id));
             }
-        } else if ui.add(design::danger(theme, "Remove from GRID")).clicked() {
-            self.confirm_selection_removal(false);
-            return;
-        } else if active.layout.cards.iter().any(|c| c.present && ids.contains(&c.id))
-            && ui.add(design::danger(theme, "Delete selected files")).clicked() {
-            action = Some(Action::DeleteSelection);
-        }
+            if groups.iter().any(|group| !ids.is_disjoint(&group.members))
+                && ui.add(design::secondary("Remove from group")).clicked()
+            {
+                action = Some(Action::Transfer(ids.clone(), None));
+            }
+        });
         if let Some(action) = action {
             self.workspace_action(action, ui.ctx());
         }
     }
 
     pub(super) fn notifications(&mut self, ctx: &egui::Context, content: egui::Rect) {
+        if let Some(active) = &self.active
+            && let Some(job) = self.imports.iter().find(|job| job.project == active.project.id && job.can_stop())
+        {
+            egui::Area::new(egui::Id::new("stop-import-renaming"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(content.left_top() + vec2(GUTTER, GUTTER))
+                .show(ctx, |ui| {
+                    if ui.button("Stop auto-renaming").on_hover_text("Keep original names for the rest of this import").clicked() {
+                        job.stop();
+                    }
+                });
+        }
         let timer = egui::Id::new("notification-display-time");
         if self.status.is_empty() || (!self.imports.is_empty() && self.status.starts_with("Importing")) {
             ctx.data_mut(|data| data.remove::<(String, f64)>(timer));
@@ -571,9 +574,10 @@ impl Active {
 }
 
 fn panel_rect(content: egui::Rect, t: f32) -> egui::Rect {
+    let max_height = (content.height() - 54. - 2. * GUTTER).max(36.);
     let full = vec2(
         width(content),
-        (content.height() - 54. - 2. * GUTTER).max(36.),
+        max_height,
     );
     let small = vec2(36., 36.);
     let size = small + (full - small) * vec2(smooth(t / 0.62), t);

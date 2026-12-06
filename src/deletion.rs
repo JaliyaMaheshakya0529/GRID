@@ -58,7 +58,8 @@ impl Deletion {
         can_recycle: bool,
         target: impl FnOnce() -> DeleteTarget,
     ) -> Option<Self> {
-        let recycle = if design::menu_action(ui, theme, design::Icon::Hide, "Remove from GRID") {
+        let recycle = if kind == "project"
+            && design::menu_action(ui, theme, design::Icon::Hide, "Detach project") {
             false
         } else if can_recycle
             && design::menu_action(ui, theme, design::Icon::Trash, &format!("Delete {kind}"))
@@ -154,6 +155,8 @@ impl Grid {
                 format!("Delete {count} files?")
             } else if state.recycle {
                 format!("Delete {kind}?")
+            } else if kind == "project" {
+                "Detach project?".into()
             } else {
                 format!("Remove {kind} from GRID?")
             };
@@ -205,7 +208,7 @@ impl Grid {
                 let button = if state.recycle {
                     design::danger(theme, "Move to Recycle Bin")
                 } else {
-                    design::danger(theme, "Remove from GRID")
+                    design::danger(theme, "Detach project")
                 };
                 let confirm = ui.add_enabled(!importing, button).clicked();
                 let cancel = ui.add(crate::design::secondary("Cancel")).clicked();

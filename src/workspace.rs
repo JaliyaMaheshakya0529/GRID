@@ -73,7 +73,6 @@ pub(super) fn menu(
     theme: Theme,
     active: &Active,
     id: u64,
-    compact: bool,
 ) -> Option<Action> {
     let card = &active.layout.cards[active.by_id[&id]];
     let singleton = HashSet::from([id]);
@@ -85,29 +84,27 @@ pub(super) fn menu(
     let single = ids.len() == 1;
     let mut action = None;
     if single && card.present {
-        if design::menu_action(ui, theme, design::Icon::Open, "Open file") {
+        if ui.add(menu_row("Open file")).clicked() {
             action = Some(Action::Open(active.project.root.join(&card.path)));
         }
         if ui
-            .add(egui::Button::new("Rename").shortcut_text("F2"))
+            .add(menu_row("Rename").shortcut_text("F2"))
             .clicked()
         {
             action = Some(Action::Rename(id));
         }
     }
     if single
-        && !compact
         && ui
-            .add(egui::Button::new("Details").shortcut_text("Alt+Enter"))
+            .add(menu_row("Details").shortcut_text("Alt+Enter"))
             .clicked()
     {
         action = Some(Action::Details(id));
     }
     ui.separator();
-    if !compact
-        && ui
-            .add(egui::Button::new("Group").shortcut_text("Ctrl+G"))
-            .clicked()
+    if ui
+        .add(menu_row("Create group").shortcut_text("Ctrl+G"))
+        .clicked()
     {
         action = Some(Action::Group(id));
     }
@@ -117,46 +114,71 @@ pub(super) fn menu(
         .iter()
         .any(|g| !ids.is_subset(&g.members))
     {
-        ui.menu_button("Move to group…", |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(300.)
-                .show(ui, |ui| {
-                    for (index, group) in active.layout.folders.iter().enumerate() {
-                        if !ids.is_subset(&group.members) && ui.button(&group.name).clicked() {
-                            action = Some(Action::Transfer(ids.clone(), Some(index)));
-                            ui.close();
-                        }
-                    }
-                });
-        });
+        egui::containers::menu::SubMenuButton::from_button(menu_row("Move to group…").right_text("⏵"))
+            .ui(ui, |ui| {
+                if let Some(destination) = group_destinations(ui, active, ids) {
+                    action = Some(destination);
+                }
+            });
     }
     if active
         .layout
         .folders
         .iter()
         .any(|g| !ids.is_disjoint(&g.members))
-        && ui.button("Remove from group").clicked()
+        && ui.add(menu_row("Remove from group")).clicked()
     {
         action = Some(Action::Transfer(ids.clone(), None));
     }
-    ui.separator();
-    if single {
-        if let Some(delete) =
-            Deletion::menu(ui, theme, "file", card.present, || DeleteTarget::Item {
+    if single && card.present {
+        ui.separator();
+        if ui.add(menu_row(egui::RichText::new("Delete file").color(theme.danger))).clicked() {
+            action = Some(Action::Delete(Deletion::new(DeleteTarget::Item {
                 project: active.project.clone(),
                 path: card.path.clone(),
                 folder: false,
-            })
-        {
-            action = Some(Action::Delete(delete));
+            }, true)));
         }
-    } else if design::menu_action(ui, theme, design::Icon::Trash, "Delete selected files") {
-        action = Some(Action::DeleteSelection);
+    } else if !single && ids.iter().any(|id| active.by_id.get(id)
+        .is_some_and(|&index| active.layout.cards[index].present))
+    {
+        ui.separator();
+        if ui.add(menu_row(egui::RichText::new("Delete selected files").color(theme.danger))).clicked() {
+            action = Some(Action::DeleteSelection);
+        }
     }
     if action.is_some() {
         ui.close();
     }
     action
+}
+
+fn menu_row<'a>(label: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
+    egui::Button::new(label).truncate().min_size(vec2(0., 30.))
+}
+
+pub(super) fn group_destinations(
+    ui: &mut egui::Ui,
+    active: &Active,
+    ids: &HashSet<u64>,
+) -> Option<Action> {
+    ui.set_min_width(180.);
+    egui::ScrollArea::vertical()
+        .max_height(240.)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (index, group) in active.layout.folders.iter().enumerate() {
+                if ids.is_subset(&group.members) {
+                    continue;
+                }
+                if ui.add_sized([ui.available_width(), 30.], menu_row(group.name.as_str())).on_hover_text(&group.name).clicked() {
+                    ui.close();
+                    return Some(Action::Transfer(ids.clone(), Some(index)));
+                }
+            }
+            None
+        })
+        .inner
 }
 
 impl Grid {

@@ -859,6 +859,7 @@ impl Grid {
         };
         let (job, progress) =
             import_progress::Job::new(project.id.clone(), count, receiver, ctx.clone());
+        if ai.is_some() { job.stage(&paths, point); }
         std::thread::spawn(move || {
             static TRANSFER: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _guard = TRANSFER.lock().unwrap_or_else(|p| p.into_inner());
@@ -876,15 +877,25 @@ impl Grid {
                         journal_failed = true;
                         return (path, Err(error));
                     }
+                    let preview = if ai.is_some() && path.is_file() {
+                        preview::render(&path, 195, 90)
+                    } else { None };
+                    if let Some(image) = &preview {
+                        let gray = image::DynamicImage::ImageRgba8(image.clone()).grayscale().into_rgba8();
+                        progress.thumbnail(index, &gray);
+                    }
                     let name_for_import = |status: &mut Option<String>| {
                         ai.as_ref().and_then(|client| {
+                            if progress.stopped() { return None; }
                             let mut shown = 0.;
                             grid_ai::import_name(client, &path, status, |fraction| {
+                                if progress.stopped() { return Err(std::io::ErrorKind::Interrupted.into()); }
                                 if fraction > shown {
                                     shown = fraction;
                                     progress.phase(ImportPhase::Naming(fraction));
                                 }
-                            })
+                                Ok(())
+                            }).filter(|_| !progress.stopped())
                         })
                     };
                     let copy_progress =
@@ -992,6 +1003,8 @@ impl Grid {
                             )
                         }
                     })();
+                    if let Some(image) = &preview { progress.thumbnail(index, image); }
+                    progress.finish_card(index, &result);
                     if let Err(error) = batch.finish_item(&result) {
                         journal_failed = true;
                         let outcome = match &result {
@@ -1415,7 +1428,7 @@ impl Grid {
                     painter.rect_filled(row, 7, theme.card.gamma_multiply(highlight));
                     if !focus {
                         design::context_menu(&hit, |ui| {
-                            file_action = workspace::menu(ui, theme, active, card.id, false);
+                            file_action = workspace::menu(ui, theme, active, card.id);
                         });
                     }
                     let symbol = Rect::from_center_size(
@@ -2311,7 +2324,7 @@ impl Grid {
             }
             if !wire_button && self.export_drag.is_none() {
                 design::context_menu(&interaction, |ui| {
-                    file_action = workspace::menu(ui, theme, active, card.id, false);
+                    file_action = workspace::menu(ui, theme, active, card.id);
                 });
             }
             if (interaction.double_clicked() || keyboard::enter(&response))
@@ -2548,6 +2561,9 @@ impl Grid {
                 Stroke::new(if selected { 1.5_f32 } else { 1.0_f32 }, border),
                 egui::StrokeKind::Inside,
             );
+        }
+        for job in self.imports.iter().filter(|job| job.project == active.project.id) {
+            job.paint(&painter, origin, zoom, active);
         }
         active.canvas_group_controls(ui, &painter, &group_bounds, zoom, theme, reserved_drag, wire_button);
         if let Some((pointer, target, label)) = drop_hint {
