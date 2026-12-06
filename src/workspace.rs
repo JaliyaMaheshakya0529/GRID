@@ -188,7 +188,7 @@ pub(super) fn group_destinations(
         if group.members.is_empty() || ids.is_subset(&group.members) {
             continue;
         }
-        if ui.add_sized([ui.available_width(), 30.], menu_row(group.name.as_str()))
+        if ui.add_sized([ui.available_width(), 30.], menu_row(group.name.as_str()).right_text(""))
             .on_hover_text(&group.name).clicked()
         {
             ui.close();
@@ -224,7 +224,7 @@ impl Grid {
                 .unwrap()
                 .transfer_cards(&ids, target, ctx),
             Action::Hide(ids) => self.set_items_hidden(&ids, ctx),
-            Action::Delete(delete) => self.deletion = Some(delete),
+            Action::Delete(delete) => self.request_deletion(delete),
             Action::DeleteSelection => {
                 self.confirm_selected_files();
             }

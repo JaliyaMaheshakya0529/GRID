@@ -344,6 +344,7 @@ impl Active {
             }
         }
         for (path, stamp) in snapshot.files {
+            saved_layout_changed |= self.reconcile_hidden(&path);
             if self.ignores(&path) || !covered(&path, &self.pending_paths) {
                 continue;
             }

@@ -359,6 +359,7 @@ impl Active {
         ) else {
             return false;
         };
+        if self.reconcile_hidden(new) { return true; }
         if old == new
             || old.as_os_str().is_empty()
             || new.as_os_str().is_empty()
@@ -885,7 +886,7 @@ impl Grid {
                         return (path, Err(error));
                     }
                     let preview = if ai.is_some() && path.is_file() {
-                        preview::render(&path, 195, 90)
+                        preview::render(&path, 384, 384)
                     } else { None };
                     if let Some(image) = &preview {
                         let gray = image::DynamicImage::ImageRgba8(image.clone()).grayscale().into_rgba8();
@@ -895,7 +896,7 @@ impl Grid {
                         ai.as_ref().and_then(|client| {
                             if progress.stopped() { return None; }
                             let mut shown = 0.;
-                            grid_ai::import_name(client, &path, status, |fraction| {
+                            grid_ai::import_name(client, &path, preview.as_ref(), status, |fraction| {
                                 if progress.stopped() { return Err(std::io::ErrorKind::Interrupted.into()); }
                                 if fraction > shown {
                                     shown = fraction;
@@ -1389,8 +1390,8 @@ impl Grid {
                     design::button_menu(&dots, folder_menu);
                 }
             });
-        if deletion.is_some() {
-            self.deletion = deletion;
+        if let Some(request) = deletion {
+            self.request_deletion(request);
         }
     }
 

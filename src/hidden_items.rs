@@ -1,8 +1,68 @@
 use super::{Active, Grid, Layout, Path, ThumbnailSize, design, egui, preview, storage, vec2};
 use std::{collections::HashSet, io};
 
+fn identity(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0x80)
+        .share_mode(7)
+        .open(path)
+        .ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+        return None;
+    }
+    let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    (index != 0).then_some((info.dwVolumeSerialNumber, index))
+}
+
+impl Active {
+    pub(super) fn reconcile_hidden(&mut self, path: &Path) -> bool {
+        let vis = &mut self.layout.visibility;
+        if vis.hidden_cards.is_empty() {
+            return false;
+        }
+        if let Some(saved) = vis.hidden_cards.get_mut(path) {
+            if saved.identity.is_none() {
+                saved.identity = identity(&self.project.root.join(path));
+                return saved.identity.is_some();
+            }
+            return false;
+        }
+        if self.by_path.contains_key(path) {
+            return false;
+        }
+        let Some(id) = identity(&self.project.root.join(path)) else {
+            return false;
+        };
+        let old = vis
+            .hidden_cards
+            .iter()
+            .find(|(old, saved)| {
+                saved.identity == Some(id)
+                    && (old.as_os_str().eq_ignore_ascii_case(path.as_os_str())
+                        || identity(&self.project.root.join(old)) != Some(id))
+            })
+            .map(|(path, _)| path.clone());
+        let Some(old) = old else { return false };
+        let mut saved = vis.hidden_cards.remove(&old).unwrap();
+        saved.card.path = path.to_owned();
+        vis.hidden_cards.insert(path.to_owned(), saved);
+        vis.hidden_paths.remove(&old);
+        vis.hide(path.to_owned());
+        if vis.forgotten.remove(&old) {
+            vis.forgotten.insert(path.to_owned());
+        }
+        true
+    }
+}
+
 impl Layout {
     pub(super) fn restore_hidden_item(&mut self, path: &Path, root: &Path) -> Option<u64> {
+        self.visibility.forgotten.remove(path);
         self.visibility.restore_file(path);
         let saved = self.visibility.hidden_cards.remove(path)?;
         if let Some(card) = self.cards.iter().find(|card| card.path == path) {
@@ -148,6 +208,7 @@ impl Grid {
             layout.visibility.hidden_cards.insert(
                 card.path.clone(),
                 storage::HiddenCard {
+                    identity: identity(&active.project.root.join(&card.path)),
                     card: card.clone(),
                     group,
                 },
@@ -182,6 +243,15 @@ impl Grid {
         let Some(active) = &mut self.active else {
             return Ok(());
         };
+        if let Some(saved) = active.layout.visibility.hidden_cards.get(path)
+            && let Some(expected) = saved.identity
+            && identity(&active.project.root.join(path)) != Some(expected)
+        {
+            active.restart_scan(ctx);
+            return Err(io::Error::other(
+                "The file moved or is unavailable. Refreshing hidden items.",
+            ));
+        }
         let before = active.layout.clone();
         let restored = active.restore_import_visibility(path);
         if restored.is_none() && active.project.root.join(path).is_file() {
@@ -214,85 +284,66 @@ impl Grid {
             self.hidden_items_open = false;
             return;
         };
-        let mut paths: Vec<_> = active.layout.visibility.hidden_paths.iter().collect();
+        let mut paths: Vec<_> = active
+            .layout
+            .visibility
+            .hidden_paths
+            .difference(&active.layout.visibility.forgotten)
+            .collect();
         paths.sort();
         let theme = self.theme;
         let modal = egui::Modal::new(egui::Id::new("hidden-items"))
             .frame(design::dialog_frame(theme))
             .show(ctx, |ui| {
-                ui.set_width((ctx.viewport_rect().width() - 56.).clamp(220., 520.));
+                ui.set_width((ctx.viewport_rect().width() - 56.).clamp(220., 900.));
                 let close =
                     design::dialog_header(ui, theme, "Hidden items", "Close hidden items", true);
                 let mut restore = None;
                 if paths.is_empty() {
                     ui.label("There are no hidden items in this project.");
                 }
-                egui::ScrollArea::vertical()
-                    .max_height(ctx.viewport_rect().height() * 0.58)
-                    .show_rows(ui, 68., paths.len(), |ui, rows| {
-                        for index in rows {
-                            let path = paths[index];
-                            let full = active.project.root.join(path);
-                            egui::Frame::new()
-                                .fill(theme.card)
-                                .corner_radius(8)
-                                .inner_margin(egui::Margin::same(6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            vec2(66., 54.),
-                                            egui::Sense::hover(),
-                                        );
-                                        if let Some(texture) =
-                                            self.thumbnails.visible(full, ThumbnailSize::Compact)
-                                        {
-                                            preview::paint(ui.painter(), rect, &texture, 1., 0.);
-                                        } else {
-                                            design::chrome_icon(
-                                                ui.painter(),
-                                                rect,
-                                                design::Icon::File,
-                                                theme.muted,
-                                            );
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.add(design::secondary("Unhide")).clicked() {
-                                                    restore = Some(path.to_path_buf());
-                                                }
-                                                ui.with_layout(
-                                                    egui::Layout::top_down(egui::Align::Min),
-                                                    |ui| {
-                                                        let name = path
-                                                            .file_name()
-                                                            .unwrap_or(path.as_os_str())
-                                                            .to_string_lossy();
-                                                        ui.add(
-                                                            egui::Label::new(name.as_ref())
-                                                                .truncate(),
-                                                        );
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(
-                                                                    path.display().to_string(),
-                                                                )
-                                                                .small()
-                                                                .color(theme.muted),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    });
-                                });
+                let mut forget = None;
+                let width = ui.available_width() - 14.;
+                let columns = (width / 185.).floor().max(1.) as usize;
+                let cell = (width - (columns - 1) as f32 * ui.spacing().item_spacing.x) / columns as f32;
+                egui::ScrollArea::vertical().auto_shrink([false, false])
+                    .max_height(ctx.viewport_rect().height() * 0.66)
+                    .show_rows(ui, 219., paths.len().div_ceil(columns), |ui, rows| {
+                        for row in rows {
+                            ui.horizontal_top(|ui| {
+                                for path in paths.iter().skip(row * columns).take(columns).copied() {
+                                    egui::Frame::new().fill(theme.card).corner_radius(8)
+                                        .inner_margin(8).show(ui, |ui| ui.vertical(|ui| {
+                                            ui.set_width(cell - 16.);
+                                            let full = active.project.root.join(path);
+                                            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 90.), egui::Sense::hover());
+                                            if let Some(texture) = self.thumbnails.visible(full, ThumbnailSize::Compact) {
+                                                preview::paint(ui.painter(), rect, &texture, 1., 0.);
+                                            } else {
+                                                design::chrome_icon(ui.painter(), rect, design::Icon::File, theme.muted);
+                                            }
+                                            ui.add(egui::Label::new(path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()).truncate());
+                                            ui.add(egui::Label::new(egui::RichText::new(path.display().to_string()).small().color(theme.muted)).truncate());
+                                            if ui.add_sized([ui.available_width(), 30.], design::primary(theme, "Unhide")).clicked() {
+                                                restore = Some(path.to_owned());
+                                            }
+                                            if ui.small_button("Remove from list").on_hover_text("Keep the file on disk and permanently omit it from this list").clicked() {
+                                                forget = Some(path.to_owned());
+                                            }
+                                        }));
+                                }
+                            });
                         }
                     });
-                (close.clicked(), restore)
+                (close.clicked(), restore, forget)
             });
         self.hidden_items_open = !(modal.inner.0 || modal.should_close());
+        if let Some(path) = modal.inner.2
+            && let Some(active) = &mut self.active
+        {
+            active.layout.visibility.forgotten.insert(path);
+            active.mark_edited(ctx);
+        }
         if let Some(path) = modal.inner.1
             && let Err(error) = self.unhide_item(&path, ctx)
         {
@@ -308,4 +359,60 @@ impl Active {
         self.reindex();
         Some(id)
     }
+}
+
+#[test]
+fn explorer_shell_rename_preserves_hidden_card_live_and_after_reopen() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    std::fs::create_dir(&root)?;
+    let data = temp.path().join("data");
+    let ctx = egui::Context::default();
+    let open = || Grid::open(data.clone(), &ctx, std::time::Instant::now());
+    let original = Path::new("original.txt");
+    std::fs::write(root.join(original), "fixture")?;
+    let mut grid = open()?;
+    grid.add_project(root.clone(), false, &ctx);
+    let active = grid.active.as_mut().unwrap();
+    active.add_file(original.into(), None);
+    let id = active.layout.cards[active.by_path[original]].id;
+    grid.set_items_hidden(&HashSet::from([id]), &ctx);
+    let shell = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference='Stop'; $folder=(New-Object -ComObject Shell.Application).NameSpace($env:GRID_RENAME_FIXTURE); $item=$folder.ParseName('original.txt'); $item.Name='renamed.txt'"])
+        .env("GRID_RENAME_FIXTURE", &root).output()?;
+    assert!(
+        shell.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shell.stderr)
+    );
+    let renamed = std::fs::read_dir(&root)?.next().unwrap()?.path();
+    let relative = renamed.strip_prefix(&root).unwrap();
+    assert_ne!(relative, original);
+    let wait = |grid: &mut Grid, path: &Path| {
+        let active = grid.active.as_mut().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !active.layout.visibility.hidden_cards.contains_key(path) {
+            active.update_files(&ctx);
+            assert!(!active.by_path.contains_key(path));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    wait(&mut grid, relative);
+    let uppercase = root.join(relative.to_string_lossy().to_uppercase());
+    std::fs::rename(&renamed, &uppercase)?;
+    wait(&mut grid, uppercase.strip_prefix(&root).unwrap());
+    grid.flush()?;
+    drop(grid);
+    let final_path = Path::new("offline.txt");
+    std::fs::rename(uppercase, root.join(final_path))?;
+    let mut grid = open()?;
+    wait(&mut grid, final_path);
+    grid.unhide_item(final_path, &ctx)?;
+    let active = grid.active.as_ref().unwrap();
+    assert_eq!(active.layout.cards.len(), 1);
+    assert_eq!(active.layout.cards[0].id, id);
+    assert!(active.layout.cards[0].present);
+    assert_eq!(active.layout.cards[0].path, final_path);
+    Ok(())
 }

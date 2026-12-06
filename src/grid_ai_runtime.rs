@@ -222,7 +222,7 @@ impl Client {
         let body = serde_json::to_vec(&json!({
             "model": "grid-local",
             "temperature": temperature, "top_k": 10,
-            "cache_prompt": false,
+            "cache_prompt": true,
             "stream": true,
             "max_tokens": max_tokens,
             "messages": [

@@ -108,7 +108,7 @@ enum Evidence {
     Image(String),
 }
 
-fn evidence(path: &Path) -> Option<Evidence> {
+fn evidence(path: &Path, preview_pixels: Option<&image::RgbaImage>) -> Option<Evidence> {
     let extension = storage::extension(path);
     if let Some(text) = document_excerpt(path, &extension) {
         let text = compact(&text, 1600);
@@ -121,7 +121,11 @@ fn evidence(path: &Path) -> Option<Evidence> {
     {
         return None;
     }
-    let pixels = preview::render(path, 384, 384)?;
+    let rendered;
+    let pixels = if let Some(pixels) = preview_pixels { pixels } else {
+        rendered = preview::render(path, 384, 384)?;
+        &rendered
+    };
     let rgb = image::RgbImage::from_fn(pixels.width(), pixels.height(), |x, y| {
         let [r, g, b, alpha] = pixels.get_pixel(x, y).0;
         let composite = |channel: u8| {
@@ -195,10 +199,11 @@ fn model_stem(text: &str) -> Option<String> {
 fn suggestion(
     client: &Client,
     source: &Path,
+    preview_pixels: Option<&image::RgbaImage>,
     progress: &mut dyn FnMut(f32) -> io::Result<()>,
 ) -> io::Result<Option<String>> {
     progress(0.05)?;
-    let Some(evidence) = evidence(source) else {
+    let Some(evidence) = evidence(source, preview_pixels) else {
         return Ok(None);
     };
     progress(0.15)?;
@@ -276,6 +281,7 @@ fn filename(source: &Path, stem: &str, number: u32) -> io::Result<OsString> {
 pub(super) fn import_name(
     client: &Client,
     source: &Path,
+    preview_pixels: Option<&image::RgbaImage>,
     status: &mut Option<String>,
     mut progress: impl FnMut(f32) -> io::Result<()>,
 ) -> Option<OsString> {
@@ -283,7 +289,7 @@ pub(super) fn import_name(
         return None;
     }
     let before = ordinary_stamp(source)?;
-    match suggestion(client, source, &mut progress) {
+    match suggestion(client, source, preview_pixels, &mut progress) {
         Ok(Some(stem)) if ordinary_stamp(source) == Some(before) => filename(source, &stem, 1).ok(),
         Ok(_) => None,
         Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
@@ -358,7 +364,7 @@ impl Review {
         self.error = None;
         let path = self.item.path.clone();
         std::thread::spawn(move || {
-            let result = suggestion(&client, &path, &mut |fraction| {
+            let result = suggestion(&client, &path, None, &mut |fraction| {
                 sender
                     .send(Update::Progress(fraction))
                     .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "Cancelled"))?;
@@ -658,14 +664,7 @@ impl Grid {
                 );
             }
             if review.pending.is_some() {
-                ui.colored_label(
-                    theme.muted,
-                    match review.progress {
-                        p if p < 0.15 => "Reading file…",
-                        p if p < 0.35 => "Preparing local model…",
-                        _ => "Generating name…",
-                    },
-                );
+                ui.colored_label(theme.muted, "Generating name…");
             }
             if let Some(error) = &review.error {
                 ui.colored_label(theme.danger, error);
@@ -1075,7 +1074,7 @@ mod tests {
             }
             let started = Instant::now();
             let mut progress = Vec::new();
-            let proposed = suggestion(&client, path, &mut |value| {
+            let proposed = suggestion(&client, path, None, &mut |value| {
                 progress.push(value);
                 Ok(())
             })?;

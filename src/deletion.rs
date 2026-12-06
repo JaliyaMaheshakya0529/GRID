@@ -8,7 +8,7 @@ use windows::{
             CoUninitialize, IBindCtx,
         },
         UI::Shell::{
-            FOF_NOERRORUI, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE,
+            FOF_NOERRORUI, FOF_NOCONFIRMATION, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE,
             FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink,
             IShellItem, SHCreateItemFromParsingName,
         },
@@ -46,6 +46,7 @@ impl DeleteTarget {
 pub struct Deletion {
     targets: Vec<DeleteTarget>,
     recycle: bool,
+    completed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     job: Option<Receiver<(usize, Option<String>)>>,
     error: Option<String>,
 }
@@ -76,6 +77,7 @@ impl Deletion {
         Self {
             targets: vec![target],
             recycle,
+            completed: Default::default(),
             job: None,
             error: None,
         }
@@ -83,11 +85,20 @@ impl Deletion {
 }
 
 impl Grid {
+    pub(super) fn request_deletion(&mut self, request: Deletion) {
+        if self.deletion.is_none() {
+            self.deletion = Some(request);
+        } else {
+            self.status = "A deletion is already in progress.".into();
+        }
+    }
+
     pub(super) fn confirm_selected_files(&mut self) {
         self.confirm_selection_removal(true);
     }
 
     pub(super) fn confirm_selection_removal(&mut self, recycle: bool) {
+        if self.deletion.is_some() { return; }
         let Some(active) = &self.active else { return };
         let targets: Vec<_> = active
             .layout
@@ -104,7 +115,8 @@ impl Grid {
             self.deletion = Some(Deletion {
                 targets,
                 recycle,
-                job: None,
+                completed: Default::default(),
+            job: None,
                 error: None,
             });
         }
@@ -134,7 +146,20 @@ impl Grid {
             state.error = error;
         }
 
-        let busy = state.job.is_some();
+        if state.job.is_some() {
+            let done = state.completed.load(std::sync::atomic::Ordering::Relaxed);
+            let total = state.targets.len();
+            egui::Area::new("recycle-progress".into()).order(egui::Order::Foreground)
+                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16., -16.)).show(ctx, |ui| {
+                    design::floating_frame(self.theme).show(ui, |ui| {
+                        ui.set_width(250.);
+                        ui.label(format!("Moving to Recycle Bin · {done}/{total}"));
+                        ui.add(egui::ProgressBar::new(done as f32 / total as f32).animate(true));
+                    });
+                });
+            self.deletion = Some(state);
+            return;
+        }
         let target = &state.targets[0];
         let count = state.targets.len();
         let kind = target.kind();
@@ -160,7 +185,7 @@ impl Grid {
             } else {
                 format!("Remove {kind} from GRID?")
             };
-            let close = design::dialog_header(ui, theme, &title, "Close confirmation", !busy);
+            let close = design::dialog_header(ui, theme, &title, "Close confirmation", true);
             egui::Frame::new().fill(theme.card).corner_radius(8)
                 .inner_margin(egui::Margin::same(9))
                 .show(ui, |ui| {
@@ -193,13 +218,6 @@ impl Grid {
             if let Some(error) = &state.error {
                 ui.colored_label(theme.danger, error);
             }
-            if busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Waiting for Windows");
-                });
-                return (false, false);
-            }
             if importing {
                 ui.label("Wait for file imports to finish.");
             }
@@ -217,7 +235,7 @@ impl Grid {
             .inner
         });
 
-        if !busy && (modal.inner.1 || modal.should_close()) {
+        if modal.inner.1 || modal.should_close() {
             return;
         }
         if modal.inner.0 {
@@ -254,8 +272,13 @@ impl Grid {
                 .collect();
             let (sender, receiver) = mpsc::channel();
             let repaint = ctx.clone();
+            let completed = state.completed.clone();
+            completed.store(0, std::sync::atomic::Ordering::Relaxed);
             std::thread::spawn(move || {
-                let result = recycle_targets(&targets, &protected);
+                let result = recycle_targets(&targets, &protected, |done| {
+                    completed.store(done, std::sync::atomic::Ordering::Relaxed);
+                    repaint.request_repaint();
+                });
                 let _ = sender.send(result);
                 repaint.request_repaint();
             });
@@ -401,7 +424,7 @@ impl Grid {
     }
 }
 
-fn recycle_targets(targets: &[DeleteTarget], protected: &[PathBuf]) -> (usize, Option<String>) {
+fn recycle_targets(targets: &[DeleteTarget], protected: &[PathBuf], mut progress: impl FnMut(usize)) -> (usize, Option<String>) {
     let paths = targets
         .iter()
         .map(|target| validate(target, protected))
@@ -414,6 +437,7 @@ fn recycle_targets(targets: &[DeleteTarget], protected: &[PathBuf]) -> (usize, O
         if let Err(error) = recycle_in_helper(path) {
             return (index, Some(format!("{} — {error}", path.display())));
         }
+        progress(index + 1);
     }
     (paths.len(), None)
 }
@@ -510,7 +534,7 @@ fn recycle(path: &Path, owner: isize) -> Result<(), String> {
             operation.SetOperationFlags(
                 FOFX_RECYCLEONDELETE
                     | FOFX_ADDUNDORECORD
-                    | FOF_WANTNUKEWARNING
+                    | FOF_NOCONFIRMATION
                     | FOF_NOERRORUI
                     | FOFX_EARLYFAILURE,
             )?;

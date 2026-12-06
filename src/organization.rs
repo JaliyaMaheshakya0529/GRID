@@ -385,24 +385,6 @@ impl Grid {
                 )
                 .on_hover_text(active.project.root.display().to_string());
                 ui.add_space(8.);
-                egui::Frame::new()
-                    .fill(theme.panel.lerp_to_gamma(theme.danger, 0.10))
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        theme.border.lerp_to_gamma(theme.danger, 0.4),
-                    ))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new("Moving files can break project links")
-                                .strong()
-                                .color(theme.danger),
-                        );
-                        ui.label("Check the proposed moves before changing file locations.");
-                    });
-                ui.add_space(8.);
                 match &review.plan {
                     Some(Ok(plan)) => {
                         if let Some((kind, path)) = &plan.protected {
@@ -422,10 +404,10 @@ impl Grid {
                             .on_hover_text(&marker);
                             ui.label("Sorting is blocked to protect links in this project.");
                         } else if plan.files.is_empty() {
-                            ui.label(egui::RichText::new("No files need sorting").strong());
+                            ui.label(egui::RichText::new("Your files are already organized").strong());
                             ui.colored_label(
                                 theme.muted,
-                                "Files in custom subfolders keep their current locations.",
+                                "Only loose files in the project folder are sorted.",
                             );
                         } else {
                             ui.label(
@@ -435,6 +417,7 @@ impl Grid {
                                 ))
                                 .strong(),
                             );
+                            ui.colored_label(theme.muted, "Review the destinations below. Moving files can affect project links.");
                             let base = base(&active.project);
                             egui::ScrollArea::vertical()
                                 .max_height(210.)
@@ -484,13 +467,13 @@ impl Grid {
                         if plan.protected.is_none()
                             && !plan.files.is_empty()
                             && ui
-                                .add(super::design::primary(theme, "Move listed files"))
+                                .add(super::design::primary(theme, "Move files"))
                                 .clicked()
                         {
                             return Some(true);
                         }
                     }
-                    if review.opening && ui.button("Organize new imports only").clicked() {
+                    if review.opening && ui.button("Keep current locations").clicked() {
                         return Some(false);
                     }
                     if ui.add(crate::design::secondary("Close")).clicked() {

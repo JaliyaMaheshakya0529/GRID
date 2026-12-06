@@ -474,6 +474,29 @@ impl Grid {
             ui.close();
             self.begin_new_project();
         }
+        if let Some(active) = &mut self.active && ui.button("New file…").clicked() {
+            ui.close();
+            if let Some(path) = rfd::FileDialog::new().set_title("Create a text file")
+                .set_directory(&active.project.root).set_file_name("Untitled.txt")
+                .add_filter("Text document", &["txt"]).save_file() {
+                let result = (|| -> std::io::Result<()> {
+                    let root = active.project.root.canonicalize()?;
+                    let parent = path.parent().ok_or_else(|| std::io::Error::other("Choose a project folder."))?.canonicalize()?;
+                    let relative = parent.strip_prefix(root).map_err(|_| std::io::Error::other("Choose a folder inside this project."))?
+                        .join(path.file_name().ok_or_else(|| std::io::Error::other("Enter a file name."))?);
+                    if active.layout.is_hidden(&relative) { return Err(std::io::Error::other("Choose a visible project folder and name.")); }
+                    std::fs::File::create_new(&path)?;
+                    active.add_file(relative.clone(), None);
+                    let id = active.layout.cards[active.by_path[&relative]].id;
+                    active.select(id, false);
+                    active.mark_edited(&ctx);
+                    self.center_on = Some(id);
+                    self.status = format!("Created {}", relative.display());
+                    Ok(())
+                })();
+                if let Err(error) = result { self.status = format!("Could not create file: {error}"); }
+            }
+        }
         if ui.button("Open existing folder").clicked() {
             ui.close();
             self.open_project_folder(&ctx);
@@ -505,7 +528,7 @@ impl Grid {
             if let Some(action) = Deletion::menu(ui, self.theme, "project", true, || {
                 DeleteTarget::Project(active.project.clone())
             }) {
-                self.deletion = Some(action);
+                self.request_deletion(action);
             }
         }
     }
@@ -876,7 +899,7 @@ impl Grid {
                 }
             });
         if let Some(action) = action {
-            self.deletion = Some(action);
+            self.request_deletion(action);
         }
         if let Some(project) = selected {
             self.select_project(project, ui.ctx());

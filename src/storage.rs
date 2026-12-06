@@ -120,11 +120,15 @@ pub struct FileVisibility {
     pub(super) hidden_wires: Vec<Wire>,
     pub(super) hidden_paths: HashSet<PathBuf>,
     #[serde(skip_serializing_if = "HashSet::is_empty")]
+    pub(super) forgotten: HashSet<PathBuf>,
+    #[serde(skip_serializing_if = "HashSet::is_empty")]
     pub(super) restored_files: HashSet<PathBuf>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct HiddenCard {
+    #[serde(default)]
+    pub identity: Option<(u32, u64)>,
     pub card: Card,
     pub group: Option<u64>,
 }
