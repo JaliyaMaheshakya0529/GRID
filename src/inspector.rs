@@ -293,7 +293,7 @@ impl Grid {
             let content_width = (trigger.rect.width() - margins.x).max(0.);
             let viewport = ui.ctx().viewport_rect();
             let rows_height = count as f32 * 30. + count.saturating_sub(1) as f32 * 4.;
-            let height = rows_height.min((viewport.height() - 72. - margins.y).max(30.));
+            let height = rows_height.min((viewport.height() - 52. - margins.y).max(30.));
             let y = trigger.rect.bottom().min(viewport.bottom() - height - margins.y - 8.);
             let anchor = egui::Rect::from_min_size(
                 pos2(trigger.rect.left(), y),
@@ -307,7 +307,10 @@ impl Grid {
                 .show(|ui| {
                     ui.set_width(content_width);
                     ui.spacing_mut().item_spacing.y = 4.;
-                    egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true])
+                    egui::ScrollArea::vertical()
+                        .max_height(height)
+                        .min_scrolled_height(height)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             action = super::workspace::group_destinations(ui, active, ids);
                         });
@@ -773,7 +776,7 @@ fn group_popup_and_notification_stack_fit_viewport() {
                     egui::SidePanel::right("test")
                         .exact_width(245.)
                         .show(ctx, |ui| {
-                            ui.add_space(180.);
+                            ui.add_space(310.);
                             popup_id.set(ui.id().with("group-picker"));
                             trigger_width.set(ui.available_width());
                             grid.selection_actions(ui, grid.theme);
@@ -821,7 +824,7 @@ fn group_popup_and_notification_stack_fit_viewport() {
             .iter()
             .filter(|(s, _)| s.starts_with("Destination"))
             .count();
-        assert!(visible >= 3 && visible <= count, "{items:?}");
+        assert!((count.min(10)..=count).contains(&visible), "{items:?}");
         let popup_rect = ctx.memory(|m| m.area_rect(popup_id.get())).unwrap();
         assert!((popup_rect.width() - trigger_width.get()).abs() <= 1., "{popup_rect:?}");
         assert!(screen.contains_rect(popup_rect), "{popup_rect:?}");

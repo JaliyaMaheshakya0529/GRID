@@ -12,6 +12,7 @@ enum OptionAction {
     ZoomSelection,
     Refresh,
     Rearrange,
+    TidyCanvas,
     Rename,
     Details,
     Group,
@@ -26,7 +27,7 @@ enum OptionAction {
     Preferences,
 }
 
-const OPTIONS: [(OptionAction, &str); 21] = [
+const OPTIONS: [(OptionAction, &str); 22] = [
     (OptionAction::NewProject, "New project"),
     (OptionAction::OpenFolder, "Open existing folder"),
     (OptionAction::Import, "Import files"),
@@ -37,6 +38,7 @@ const OPTIONS: [(OptionAction, &str); 21] = [
     (OptionAction::ZoomSelection, "Zoom to selection"),
     (OptionAction::Refresh, "Refresh files"),
     (OptionAction::Rearrange, "Rearrange files on disk"),
+    (OptionAction::TidyCanvas, "Clean up items"),
     (OptionAction::Rename, "Rename · F2"),
     (OptionAction::Details, "Details · Alt+Enter"),
     (OptionAction::Group, "Group · Ctrl+G"),
@@ -239,6 +241,7 @@ impl Grid {
             OptionAction::Details => self.active.as_ref().is_some_and(|a| a.selection.len()==1),
             OptionAction::Group => self.active.as_ref().is_some_and(|a| !a.selection.is_empty()),
             OptionAction::RemoveGroup => self.active.as_ref().is_some_and(|a| a.layout.folders.iter().any(|g| !g.members.is_disjoint(&a.selection))),
+            OptionAction::TidyCanvas => self.active.as_ref().is_some_and(|a| !a.layout.cards.is_empty()),
             OptionAction::Import
             | OptionAction::Rearrange
             | OptionAction::Refresh
@@ -281,6 +284,7 @@ impl Grid {
                 self.center_on = None;
                 self.fit_target = Some(super::CanvasFit::Selection);
             }
+            OptionAction::TidyCanvas => self.tidy_canvas(ctx),
             OptionAction::Rearrange => self.review_organization(false),
             OptionAction::Refresh => self.refresh_project(ctx),
             OptionAction::FindFiles => {

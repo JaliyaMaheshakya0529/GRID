@@ -4,6 +4,45 @@ use eframe::egui::{
     self, Align2, Color32, FontFamily, FontId, Rect, RichText, Stroke, TextStyle, Vec2, vec2,
 };
 
+pub(super) fn paint_activity_bar(ui: &egui::Ui, bounds: Rect, color: Color32) {
+    if !bounds.is_positive() {
+        return;
+    }
+    let phase = if ui.style().animation_time > 0. {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        let time = ui.input(|input| input.time);
+        ((1. - (time * std::f64::consts::PI).cos()) * 0.5) as f32
+    } else {
+        0.5
+    };
+    let width = (bounds.width() * 0.25).min(32.);
+    let left = bounds.left() + (bounds.width() - width) * phase;
+    let bar = Rect::from_min_size(egui::pos2(left, bounds.top()), vec2(width, bounds.height()));
+    ui.painter().rect_filled(bar, 2, color);
+}
+
+#[test]
+fn activity_bar_moves_both_ways_without_changing_width() {
+    let ctx = egui::Context::default();
+    let bounds = Rect::from_min_size(egui::pos2(20., 20.), vec2(160., 3.));
+    let color = Color32::from_rgb(49, 135, 228);
+    let draw = |time| {
+        let output = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| paint_activity_bar(ui, bounds, color));
+        });
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(shape) if shape.fill == color => Some(shape.rect),
+            _ => None,
+        }).unwrap()
+    };
+    let [start, middle, end, returning] = [0., 0.5, 1., 1.5].map(draw);
+    assert_eq!(start.left(), bounds.left());
+    assert_eq!(end.right(), bounds.right());
+    assert!(start.left() < middle.left() && middle.left() < end.left());
+    assert_eq!(returning, middle);
+    assert_eq!(start.width(), end.width());
+}
+
 pub fn apply(theme: Theme, ctx: &egui::Context) {
     let mode = match theme.mode {
         crate::theme::Mode::Dark => egui::Theme::Dark,

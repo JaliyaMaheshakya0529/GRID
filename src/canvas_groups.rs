@@ -82,7 +82,118 @@ fn clearance(moving: &[Rect], occupied: &[Rect]) -> Vec2 {
     }
 }
 
+impl super::Grid {
+    pub(super) fn tidy_canvas(&mut self, ctx: &egui::Context) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if active.layout.cards.is_empty() {
+            return;
+        }
+        active.cancel_move(ctx);
+        active.tidy_card_positions(ctx);
+        self.list = false;
+        self.center_on = None;
+        self.fit_target = Some(super::CanvasFit::Project);
+        ctx.request_repaint();
+    }
+}
+
 impl Active {
+    fn tidy_card_positions(&mut self, ctx: &egui::Context) {
+        struct Block {
+            cards: Vec<usize>,
+            columns: usize,
+            inset: Vec2,
+            size: Vec2,
+        }
+
+        let mut assigned = HashSet::new();
+        let mut blocks = Vec::new();
+        let make_block = |mut cards: Vec<usize>, group: bool| {
+            if cards.is_empty() {
+                return None;
+            }
+            cards.sort_unstable_by(|&a, &b| {
+                let a = &self.layout.cards[a];
+                let b = &self.layout.cards[b];
+                a.search_text.cmp(&b.search_text).then(a.id.cmp(&b.id))
+            });
+            let columns = (cards.len() as f32).sqrt().ceil() as usize;
+            let rows = cards.len().div_ceil(columns);
+            let padding = if group {
+                Vec2::splat(GROUP_PADDING)
+            } else {
+                Vec2::ZERO
+            };
+            let header = if group {
+                vec2(0., MAX_HEADER_HEIGHT)
+            } else {
+                Vec2::ZERO
+            };
+            let size = vec2(columns as f32, rows as f32) * super::CELL
+                - (super::CELL - super::CARD_SIZE)
+                + 2. * padding
+                + header;
+            Some(Block {
+                cards,
+                columns,
+                inset: padding + header,
+                size,
+            })
+        };
+        for group in &self.layout.folders {
+            let members = group
+                .members
+                .iter()
+                .filter_map(|id| self.by_id.get(id).copied())
+                .filter(|&index| assigned.insert(index))
+                .collect();
+            blocks.extend(make_block(members, true));
+        }
+        let loose = (0..self.layout.cards.len())
+            .filter(|i| !assigned.contains(i))
+            .collect();
+        blocks.extend(make_block(loose, false));
+
+        // Pack full groups even when collapsed, so expanding them keeps neighbors clear.
+        let gap = 2. * CANVAS_GAP;
+        let area: f32 = blocks
+            .iter()
+            .map(|block| (block.size.x + gap) * (block.size.y + gap))
+            .sum();
+        let widest = blocks.iter().map(|block| block.size.x).fold(0., f32::max);
+        let row_width = (area * 1.5).sqrt().max(widest);
+        let anchor = vec2(20., 20.);
+        let mut offset = Vec2::ZERO;
+        let mut row_height: f32 = 0.;
+        let mut moves = Vec::new();
+        for block in blocks {
+            if offset.x > 0. && offset.x + block.size.x > row_width {
+                offset = vec2(0., offset.y + row_height + gap);
+                row_height = 0.;
+            }
+            for (index, card) in block.cards.into_iter().enumerate() {
+                let cell = vec2(
+                    (index % block.columns) as f32,
+                    (index / block.columns) as f32,
+                );
+                let point = (anchor + offset + block.inset + cell * super::CELL).into();
+                let card = &mut self.layout.cards[card];
+                if point != card.point {
+                    moves.push((card.id, card.point, point));
+                    card.point = point;
+                }
+            }
+            row_height = row_height.max(block.size.y);
+            offset.x += block.size.x + gap;
+        }
+        if !moves.is_empty() {
+            self.history.card_moves(moves);
+            self.camera = None;
+            self.mark_edited(ctx);
+        }
+    }
     pub(super) fn separate_canvas_items(
         &mut self,
         affected: &[u64],
@@ -744,6 +855,92 @@ impl super::Grid {
             active.rename_group = Some((index, name, false));
         }
     }
+}
+
+#[test]
+fn tidy_canvas_compacts_groups_and_is_one_undoable_edit() -> std::io::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("project");
+    std::fs::create_dir(&root)?;
+    let ctx = egui::Context::default();
+    let mut grid = super::Grid::open(fixture.path().join("data"), &ctx, std::time::Instant::now())?;
+    grid.add_project(root.clone(), false, &ctx);
+
+    let active = grid.active.as_mut().unwrap();
+    for n in 0..21 {
+        let path = std::path::PathBuf::from(format!("file-{n:02}.txt"));
+        std::fs::write(root.join(&path), b"fixture")?;
+        active.add_file(path, Some([n as f32 * 600., (n % 3) as f32 * 1100.]));
+    }
+    let ids: Vec<_> = active.layout.cards.iter().map(|card| card.id).collect();
+    for (name, members, expanded) in [
+        ("Documents", &ids[..2], true),
+        ("Images", &ids[2..18], false),
+        ("Design", &ids[18..20], true),
+    ] {
+        active.layout.folders.push(super::storage::VirtualFolder {
+            name: name.into(),
+            expanded,
+            members: members.iter().copied().collect(),
+            hidden_key: None,
+            import_category: None,
+        });
+    }
+    active.layout.wires.push(super::storage::Wire {
+        from: ids[0],
+        to: ids[18],
+        label: "Reference".into(),
+    });
+    let points = |grid: &super::Grid| {
+        grid.active
+            .as_ref()
+            .unwrap()
+            .layout
+            .cards
+            .iter()
+            .map(|card| card.point)
+            .collect::<Vec<_>>()
+    };
+    let before = points(&grid);
+    grid.list = true;
+    grid.tidy_canvas(&ctx);
+    assert!(!grid.list);
+    assert!(matches!(grid.fit_target, Some(super::CanvasFit::Project)));
+    let after = points(&grid);
+    assert_ne!(before, after);
+    let active = grid.active.as_mut().unwrap();
+    assert!(!active.layout.folders[1].expanded);
+    active.layout.folders[1].expanded = true;
+    let card_bounds = |card: &Card| Rect::from_min_size(card.point.into(), super::CARD_SIZE);
+    let frames = active.group_bounds(1., card_bounds);
+    let loose = card_bounds(active.layout.cards.last().unwrap());
+    for (i, group) in active.layout.folders.iter().enumerate() {
+        assert_eq!(group.members.len(), [2, 16, 2][i]);
+        assert!(!overlaps(frames[i].frame, loose));
+        assert!(
+            frames[..i]
+                .iter()
+                .all(|other| !overlaps(frames[i].frame, other.frame))
+        );
+    }
+    assert!(frames[0].frame.width() < 500.);
+    assert!(frames[1].frame.height() < 700.);
+    assert_eq!(active.layout.wires[0].label, "Reference");
+
+    grid.tidy_canvas(&ctx);
+    assert_eq!(points(&grid), after);
+    grid.apply_history(false, &ctx);
+    assert_eq!(points(&grid), before);
+    grid.apply_history(true, &ctx);
+    assert_eq!(points(&grid), after);
+    grid.flush()?;
+    for n in 0..21 {
+        assert_eq!(
+            std::fs::read(root.join(format!("file-{n:02}.txt")))?,
+            b"fixture"
+        );
+    }
+    Ok(())
 }
 
 #[test]

@@ -421,7 +421,7 @@ impl Grid {
                                     }
                                 }
                                 if let Some((name, progress)) = import.map(|job| job.progress())
-                                    .or_else(|| self.background_rename().map(|(name, value)| (name, Some(value))))
+                                    .or_else(|| self.background_rename().map(|(name, _)| (name, None)))
                                 {
                                     label = name;
                                     drag.on_hover_text(&label);
@@ -431,19 +431,11 @@ impl Grid {
                                     let width = bar.width();
                                     if let Some(fraction) = progress {
                                         bar.max.x = bar.min.x + width * fraction.clamp(0., 1.);
+                                        if bar.is_positive() {
+                                            ui.painter().rect_filled(bar, 2, theme.accent);
+                                        }
                                     } else {
-                                        let phase = if ctx.style().animation_time > 0. {
-                                            ctx.request_repaint_after(std::time::Duration::from_millis(33));
-                                            let time = ctx.input(|input| input.time);
-                                            1. - ((time % 2.) - 1.).abs() as f32
-                                        } else {
-                                            0.5
-                                        };
-                                        bar.min.x += width * 0.75 * phase;
-                                        bar.max.x = bar.min.x + width * 0.25;
-                                    }
-                                    if bar.is_positive() {
-                                        ui.painter().rect_filled(bar, 2, theme.accent);
+                                        design::paint_activity_bar(ui, bar, theme.accent);
                                     }
                                 }
                                 let galley = design::fit_line(
@@ -556,6 +548,11 @@ impl Grid {
             }
             if ui.button("Hidden items").clicked() {
                 self.hidden_items_open = true;
+                ui.close();
+            }
+            let can_tidy = self.active.as_ref().is_some_and(|a| !a.layout.cards.is_empty());
+            if ui.add_enabled(can_tidy, egui::Button::new("Clean up items")).clicked() {
+                self.tidy_canvas(ui.ctx());
                 ui.close();
             }
             if ui.button("Reset canvas view").clicked() {
@@ -1042,7 +1039,7 @@ mod tests {
             queued.stage(std::slice::from_ref(&source), [0., 0.]);
             running.stage(std::slice::from_ref(&source), [0., 0.]);
             progress.start(0, &source);
-            progress.phase(super::super::import_progress::Phase::Naming(0.5));
+            progress.phase(super::super::import_progress::Phase::Naming);
             grid.imports.extend([queued, running]);
 
             let mut draw = |events| {

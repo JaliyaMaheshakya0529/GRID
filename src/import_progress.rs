@@ -8,7 +8,7 @@ use std::{
 pub(super) enum Phase {
     Queued,
     Preparing,
-    Naming(f32),
+    Naming,
     Transferring(Option<f32>),
     Conflict,
     Finishing,
@@ -235,10 +235,10 @@ fn reports_the_current_import_phase_until_the_worker_finishes() -> std::io::Resu
     assert!(grid.background_import("another-project").is_none());
 
     reporter.start(1, Path::new("document.docx"));
-    reporter.phase(Phase::Naming(0.35));
+    reporter.phase(Phase::Naming);
     let (name, value) = grid.background_import(project).unwrap();
     assert_eq!(name, "Naming · 1/2 done · document.docx");
-    assert_eq!(value, Some(0.35));
+    assert_eq!(value, None);
     reporter.phase(Phase::Transferring(None));
     assert_eq!(grid.background_import(project).unwrap().1, None);
     reporter.phase(Phase::Transferring(Some(0.75)));
@@ -268,7 +268,7 @@ impl Job {
         let (action, fraction) = match state.phase {
             Phase::Queued => ("Import queued", Some(0.)),
             Phase::Preparing => ("Preparing", None),
-            Phase::Naming(value) => ("Naming", Some(value)),
+            Phase::Naming => ("Naming", None),
             Phase::Transferring(value) => ("Importing", value),
             Phase::Conflict => (
                 "Waiting for file choice",

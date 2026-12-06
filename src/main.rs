@@ -153,6 +153,7 @@ struct CameraTransition {
 }
 
 enum CanvasFit {
+    Project,
     Selection,
     Group(usize),
 }
@@ -905,13 +906,9 @@ impl Grid {
                     let name_for_import = |status: &mut Option<String>| {
                         ai.as_ref().and_then(|client| {
                             if progress.stopped() { return None; }
-                            let mut shown = 0.;
-                            grid_ai::import_name(client, &path, preview.as_ref(), status, |fraction| {
+                            progress.phase(ImportPhase::Naming);
+                            grid_ai::import_name(client, &path, preview.as_ref(), status, |_| {
                                 if progress.stopped() { return Err(std::io::ErrorKind::Interrupted.into()); }
-                                if fraction > shown {
-                                    shown = fraction;
-                                    progress.phase(ImportPhase::Naming(fraction));
-                                }
                                 Ok(())
                             }).filter(|_| !progress.stopped())
                         })
@@ -1760,7 +1757,7 @@ impl Grid {
             let point = Vec2::from(active.layout.cards[index].point);
             target_pan = working_view.center() - rect.min - (point + card_size / 2.0) * zoom;
         }
-        let fit_target = self.fit_target.take();
+        let fit_target = self.fit_target.take().or_else(|| fit.then_some(CanvasFit::Project));
         let card_bounds =
             |card: &Card| Rect::from_min_size(pos2(card.point[0], card.point[1]), card_size);
         let bounds = match fit_target {
@@ -1770,7 +1767,7 @@ impl Grid {
                 .filter_map(|id| active.by_id.get(id))
                 .map(|&index| card_bounds(&active.layout.cards[index]))
                 .fold(Rect::NOTHING, Rect::union),
-            None if fit => active.layout.cards.iter()
+            Some(CanvasFit::Project) => active.layout.cards.iter()
                 .filter(|card| !collapsed.contains_key(&card.id))
                 .map(card_bounds)
                 .chain(active.group_bounds(1., card_bounds).into_iter().map(|group| group.frame))

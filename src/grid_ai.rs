@@ -662,16 +662,12 @@ impl Grid {
                     review.error = Some("The file changed during analysis. Generate a new suggestion.".into());
                 }
             }
-            if review.progress > 0.0 {
-                let start = rect.left_bottom() + egui::vec2(5.0, -2.0);
-                let width = ((rect.width() - 10.0) * review.progress).max(3.0);
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(start, egui::vec2(width, 3.0)),
-                    2,
-                    color,
-                );
-            }
             if review.pending.is_some() {
+                let bounds = egui::Rect::from_min_size(
+                    rect.left_bottom() + egui::vec2(5., -2.),
+                    egui::vec2(rect.width() - 10., 3.),
+                );
+                design::paint_activity_bar(ui, bounds, color);
                 ui.colored_label(theme.muted, "Generating name…");
             }
             if let Some(error) = &review.error {

@@ -213,6 +213,10 @@ impl History {
         self.redo.clear();
     }
 
+    pub(super) fn card_moves(&mut self, moves: Vec<(u64, [f32; 2], [f32; 2])>) {
+        self.push(Action { moves, ..Default::default() });
+    }
+
     pub(super) fn groups(&mut self, before: &[VirtualFolder], after: &[VirtualFolder]) {
         self.group_moves(before,after,Vec::new());
     }
