@@ -45,7 +45,7 @@ fn window_controls(ui: &mut Ui, theme: Theme, area: Rect, maximized: bool) -> bo
         );
         let closing = matches!(icon, Icon::Close);
         let fill = if closing {
-            egui::Color32::from_gray(72)
+            egui::Color32::from_rgb(175, 34, 48)
         } else {
             theme.hover
         };
@@ -56,7 +56,7 @@ fn window_controls(ui: &mut Ui, theme: Theme, area: Rect, maximized: bool) -> bo
             rect,
             icon,
             if closing {
-                theme.text.lerp_to_gamma(egui::Color32::WHITE, hover)
+                theme.danger.lerp_to_gamma(egui::Color32::WHITE, hover)
             } else {
                 theme.text
             },

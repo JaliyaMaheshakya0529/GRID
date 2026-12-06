@@ -25,6 +25,10 @@ pub(super) struct Runtime {
 impl Runtime {
     pub(super) fn prepare(&self) -> Arc<Client> {
         let client = self.client();
+        #[cfg(test)]
+        if client.test_executable.is_none() {
+            return client;
+        }
         if !client.preparing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let worker = client.clone();
             std::thread::spawn(move || {
@@ -305,12 +309,9 @@ impl Client {
                 command.env_remove(key);
             }
         }
-        let threads = if std::thread::available_parallelism().is_ok_and(|count| count.get() >= 8) {
-            4
-        } else {
-            2
-        };
-        let threads = threads.to_string();
+        let threads = std::thread::available_parallelism()
+            .map_or(2, |count| count.get().saturating_sub(1).clamp(1, 7))
+            .to_string();
         let child = command
             .current_dir(&model_files.folder)
             .arg("-m")

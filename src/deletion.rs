@@ -71,7 +71,7 @@ impl Deletion {
         Some(Self::new(target(), recycle))
     }
 
-    fn new(target: DeleteTarget, recycle: bool) -> Self {
+    pub(super) fn new(target: DeleteTarget, recycle: bool) -> Self {
         Self {
             targets: vec![target],
             recycle,
@@ -83,12 +83,16 @@ impl Deletion {
 
 impl Grid {
     pub(super) fn confirm_selected_files(&mut self) {
+        self.confirm_selection_removal(true);
+    }
+
+    pub(super) fn confirm_selection_removal(&mut self, recycle: bool) {
         let Some(active) = &self.active else { return };
         let targets: Vec<_> = active
             .layout
             .cards
             .iter()
-            .filter(|card| card.present && active.selection.contains(&card.id))
+            .filter(|card| (!recycle || card.present) && active.selection.contains(&card.id))
             .map(|card| DeleteTarget::Item {
                 project: active.project.clone(),
                 path: card.path.clone(),
@@ -98,7 +102,7 @@ impl Grid {
         if !targets.is_empty() {
             self.deletion = Some(Deletion {
                 targets,
-                recycle: true,
+                recycle,
                 job: None,
                 error: None,
             });
@@ -144,7 +148,9 @@ impl Grid {
             .frame(design::dialog_frame(theme))
             .show(ctx, |ui| {
             ui.set_width(386.0);
-            let title = if count > 1 {
+            let title = if count > 1 && !state.recycle {
+                format!("Remove {count} files from GRID?")
+            } else if count > 1 {
                 format!("Delete {count} files?")
             } else if state.recycle {
                 format!("Delete {kind}?")
@@ -176,6 +182,7 @@ impl Grid {
                 (true, "file", 1) => "Windows will move this file to the Recycle Bin.",
                 (true, "file", _) => "Windows will move these files to the Recycle Bin.",
                 (true, _, _) => "Windows will move this folder and everything inside it to the Recycle Bin.",
+                (false, "file", n) if n > 1 => "The files stay on disk. GRID hides their cards and removes their connections.",
                 (false, "file", _) => "The file stays on disk. GRID hides its card and removes its connections.",
                 (false, "folder", _) => "The folder and its contents stay on disk. GRID hides the folder and removes the cards and connections inside it.",
                 (false, _, _) => "The project folder stays on disk. You can add it back with Open existing folder.",
@@ -198,7 +205,7 @@ impl Grid {
                 let button = if state.recycle {
                     design::danger(theme, "Move to Recycle Bin")
                 } else {
-                    design::primary(theme, "Remove from GRID")
+                    design::danger(theme, "Remove from GRID")
                 };
                 let confirm = ui.add_enabled(!importing, button).clicked();
                 let cancel = ui.add(crate::design::secondary("Cancel")).clicked();
@@ -218,9 +225,14 @@ impl Grid {
                 return;
             }
             if !state.recycle {
-                match self.remove_from_grid(target, ctx) {
+                let removed = if count > 1 {
+                    self.remove_selected_from_grid(&state.targets, ctx)
+                } else {
+                    self.remove_from_grid(target, ctx)
+                };
+                match removed {
                     Ok(()) => {
-                        self.status = format!("Removed {name} from GRID.");
+                        self.status = if count == 1 { format!("Removed {name} from GRID.") } else { format!("Removed {count} files from GRID.") };
                         return;
                     }
                     Err(error) => {
@@ -248,6 +260,33 @@ impl Grid {
             state.job = Some(receiver);
         }
         self.deletion = Some(state);
+    }
+
+    fn remove_selected_from_grid(&mut self, targets: &[DeleteTarget], ctx: &egui::Context) -> std::io::Result<()> {
+        let active = self.active.as_mut().ok_or_else(|| std::io::Error::other("Open the project before removing files."))?;
+        let mut paths = std::collections::HashSet::new();
+        for target in targets {
+            match target {
+                DeleteTarget::Item { project, path, folder: false } if project.id == active.project.id => {
+                    paths.insert(path.clone());
+                }
+                _ => return Err(std::io::Error::other("The file selection has changed.")),
+            }
+        }
+        let mut layout = active.layout.clone();
+        for path in &paths {
+            layout.visibility.hide(path.clone());
+        }
+        layout.remove_matching(|path| paths.contains(path));
+        storage::save(&self.data.join("layouts").join(format!("{}.json", active.project.id)), &layout)?;
+        active.history.record_removal(&active.layout, &layout);
+        active.layout = layout;
+        active.refresh_indexes_after_removal(ctx);
+        active.dirty_at = None;
+        self.wire_gesture.cancel();
+        self.center_on = None;
+        self.thumbnails.invalidate_paths(paths.iter().map(|path| active.project.root.join(path)));
+        Ok(())
     }
 
     fn remove_from_grid(
@@ -534,6 +573,19 @@ mod tests {
             [root.join("first.txt"), root.join("second.txt")]
         );
         assert!(state.targets.iter().all(|target| target.path().is_file()));
+
+        grid.confirm_selection_removal(false);
+        let removal = grid.deletion.take().unwrap();
+        assert!(!removal.recycle);
+        grid.remove_selected_from_grid(&removal.targets, &ctx)?;
+        let active = grid.active.as_ref().unwrap();
+        for target in &state.targets {
+            let path = target.path();
+            assert!(path.is_file());
+            let relative = path.strip_prefix(&root).unwrap();
+            assert!(active.layout.is_hidden(relative));
+            assert!(!active.by_path.contains_key(relative));
+        }
         Ok(())
     }
 

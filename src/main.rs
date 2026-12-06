@@ -302,6 +302,7 @@ impl Active {
                 (card.present && storage::matches_search(&card.search_text, query))
                     .then_some(card.id)
             }));
+        self.selected = self.selection.iter().copied().min();
     }
 
     fn prune_selection(&mut self) {

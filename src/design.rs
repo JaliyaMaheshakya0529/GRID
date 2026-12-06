@@ -205,6 +205,7 @@ pub fn paint_chrome_button(
     ui.painter().rect_filled(rect, theme.button_radius, fill);
     let color = match (selected || response.hovered(), enabled) {
         (_, false) => theme.muted.gamma_multiply(0.48),
+        (_, true) if matches!(icon, Icon::Close) => theme.danger,
         (true, true) => theme.text,
         (false, true) => theme.muted,
     };
@@ -502,7 +503,7 @@ pub fn menu_action(ui: &mut egui::Ui, theme: Theme, icon: Icon, label: &str) -> 
         response.id,
         response.hovered() || response.has_focus(),
     );
-    let danger = matches!(icon, Icon::Trash);
+    let danger = matches!(icon, Icon::Trash | Icon::Hide);
     let color = if danger { theme.danger } else { theme.text };
     let icon_color = if danger { theme.danger } else { theme.muted };
     let painter = ui.painter();

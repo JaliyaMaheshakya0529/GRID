@@ -24,6 +24,12 @@ pub(super) fn input_bounds(
 
 impl Grid {
     pub(super) fn details(&mut self, ctx: &egui::Context, content: egui::Rect) {
+        if let Some(active) = &mut self.active
+            && active.inspector.last_selection != active.selection
+        {
+            active.inspector.last_selection.clone_from(&active.selection);
+            active.inspector.open();
+        }
         let selected = self.active.as_ref().and_then(Active::selected).is_some();
         let theme = self.theme;
         let id = egui::Id::new("file-inspector");
@@ -39,39 +45,6 @@ impl Grid {
             ctx.request_repaint();
         }
         if !expanded && t == 0. {
-            if !self.status.is_empty() {
-                egui::Area::new(id.with("message"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(pos2(
-                        content.right() - GUTTER - width(content),
-                        content.top() + GUTTER,
-                    ))
-                    .show(ctx, |ui| {
-                        design::floating_frame(theme).show(ui, |ui| {
-                            ui.set_width(width(content) - 26.);
-                            ui.horizontal(|ui| {
-                                if design::chrome_button(
-                                    ui,
-                                    theme,
-                                    design::Icon::Close,
-                                    "Dismiss message",
-                                    false,
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    self.status.clear();
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&self.status).color(theme.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                        });
-                    });
-            }
             return;
         }
         let panel = panel_rect(content, t);
@@ -140,6 +113,18 @@ impl Grid {
         let Some(active) = &mut self.active else {
             return;
         };
+        if active.selection.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label(design::heading(theme, &format!("{} files selected", active.selection.len()), 16.));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if design::chrome_button(ui, theme, design::Icon::Close, "Close details", false, true).clicked() {
+                        active.inspector.minimize();
+                    }
+                });
+            });
+            self.selection_actions(ui, theme);
+            return;
+        }
         let Some(card) = active.selected() else {
             return;
         };
@@ -147,7 +132,6 @@ impl Grid {
         let relative = card.path.clone();
         let path = active.project.root.join(&relative);
         let present = card.present;
-        let mut rename = false;
         let close = ui
             .horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -159,15 +143,12 @@ impl Grid {
                         false,
                         true,
                     );
-                    rename = ui.add_sized(
+                    ui.add_sized(
                         [ui.available_width(), 34.],
                         egui::Label::new(design::heading(theme, &card.name(), 16.))
                             .truncate()
-                            .sense(egui::Sense::click())
                             .halign(egui::Align::Min),
-                    )
-                    .on_hover_text(if present { format!("{} · Rename (F2)", card.name()) } else { card.name().to_owned() })
-                    .clicked() && present;
+                    );
                     close
                 })
                 .inner
@@ -194,12 +175,12 @@ impl Grid {
                         .size(11.0)
                         .color(theme.muted),
                 )
-                .truncate(),
+                .truncate().show_tooltip_when_elided(false),
             )
             .on_hover_text(relative.display().to_string());
         }
         ui.add_space(4.0);
-        if rename {
+        if present && !self.editing_name(id) && ui.button("Rename").on_hover_text("Rename file (F2)").clicked() {
             self.ai_rename(id, ui.ctx());
         }
         self.rename_editor(ui, id);
@@ -269,12 +250,129 @@ impl Grid {
             self.center_on = Some(other);
             self.list = false;
         }
-        if !self.status.is_empty() {
-            ui.separator();
-            ui.add(
-                egui::Label::new(egui::RichText::new(&self.status).color(theme.muted)).truncate(),
-            )
-            .on_hover_text(&self.status);
+        self.selection_actions(ui, theme);
+    }
+
+    fn selection_actions(&mut self, ui: &mut egui::Ui, theme: Theme) {
+        use super::workspace::Action;
+        let Some(active) = &self.active else { return };
+        let Some(card) = active.selected() else { return };
+        let ids = &active.selection;
+        let mut action = None;
+        ui.separator();
+        ui.label(design::heading(theme, "Groups", 15.));
+        if ui.button("Create group").clicked() {
+            action = Some(Action::Group(card.id));
+        }
+        let groups = &active.layout.folders;
+        if groups.iter().any(|g| !ids.is_subset(&g.members)) {
+            egui::ComboBox::from_id_salt("group-destination")
+                .width(ui.available_width())
+                .selected_text("Move to group…")
+                .show_ui(ui, |ui| {
+                    for (index, group) in groups.iter().enumerate() {
+                        if !ids.is_subset(&group.members)
+                            && ui.add(egui::Button::new(&group.name).truncate()).on_hover_text(&group.name).clicked()
+                        {
+                            action = Some(Action::Transfer(ids.clone(), Some(index)));
+                            ui.close();
+                        }
+                    }
+                });
+        }
+        if groups.iter().any(|g| !ids.is_disjoint(&g.members))
+            && ui.button("Remove from group").clicked() {
+            action = Some(Action::Transfer(ids.clone(), None));
+        }
+        ui.separator();
+        if ids.len() == 1 {
+            let recycle = if ui.add(design::danger(theme, "Remove from GRID")).clicked() {
+                Some(false)
+            } else if card.present && ui.add(design::danger(theme, "Delete file")).clicked() {
+                Some(true)
+            } else { None };
+            if let Some(recycle) = recycle {
+                action = Some(Action::Delete(super::Deletion::new(super::DeleteTarget::Item {
+                    project: active.project.clone(), path: card.path.clone(), folder: false,
+                }, recycle)));
+            }
+        } else if ui.add(design::danger(theme, "Remove from GRID")).clicked() {
+            self.confirm_selection_removal(false);
+            return;
+        } else if active.layout.cards.iter().any(|c| c.present && ids.contains(&c.id))
+            && ui.add(design::danger(theme, "Delete selected files")).clicked() {
+            action = Some(Action::DeleteSelection);
+        }
+        if let Some(action) = action {
+            self.workspace_action(action, ui.ctx());
+        }
+    }
+
+    pub(super) fn notifications(&mut self, ctx: &egui::Context, content: egui::Rect) {
+        let timer = egui::Id::new("notification-display-time");
+        if self.status.is_empty() || (!self.imports.is_empty() && self.status.starts_with("Importing")) {
+            ctx.data_mut(|data| data.remove::<(String, f64)>(timer));
+            return;
+        }
+        let theme = self.theme;
+        let retry = self.rename_notice.as_ref().and_then(|(project, id, message)| {
+            (message == &self.status && self.active.as_ref().is_some_and(|a|
+                &a.project.id == project && a.by_id.contains_key(id))).then_some(*id)
+        });
+        let width = (content.width() - GUTTER * 2.).clamp(100., 360.);
+        let brief = self.status.starts_with("Renamed to ")
+            || (self.status.starts_with("Added ") && !self.status.contains("  •  "));
+        let card = egui::Area::new(egui::Id::new("workspace-notification"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(pos2(content.right() - GUTTER, content.bottom() - 68.))
+            .show(ctx, |ui| {
+                design::floating_frame(theme).show(ui, |ui| {
+                    ui.set_width(width - 26.);
+                    ui.horizontal_top(|ui| {
+                        let dismiss = design::chrome_button(ui, theme, design::Icon::Close, "Dismiss message", false, true);
+                        egui::ScrollArea::vertical().max_height((content.height() * 0.35).max(48.)).show(ui, |ui| {
+                            ui.add(egui::Label::new(&self.status).wrap());
+                        });
+                        if dismiss.clicked() {
+                            self.status.clear();
+                        }
+                    });
+                    if let Some(id) = retry {
+                        ui.horizontal(|ui| {
+                            if ui.button("Try again").clicked() {
+                                self.status.clear();
+                                self.retry_rename(id, ctx);
+                            }
+                            if ui.button("Edit name").clicked() {
+                                self.status.clear();
+                                self.ai_rename(id, ctx);
+                            }
+                        });
+                    }
+                });
+            });
+        if brief {
+            let now = ctx.input(|i| i.time);
+            let hovered = card.response.contains_pointer() ||
+                ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id))
+                    .is_some_and(|r| card.response.rect.contains_rect(r.rect));
+            let elapsed = ctx.data_mut(|data| {
+                let stamp = data.get_temp_mut_or_default::<(String, f64)>(timer);
+                if stamp.0 != self.status || hovered {
+                    stamp.0.clone_from(&self.status);
+                    stamp.1 = now;
+                }
+                now - stamp.1
+            });
+            if elapsed >= 6. {
+                self.status.clear();
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(6. - elapsed));
+            }
+        } else {
+            ctx.data_mut(|data| data.remove::<(String, f64)>(timer));
         }
     }
 }
@@ -499,10 +597,11 @@ fn smooth(t: f32) -> f32 {
 
 pub(super) struct Visibility {
     pub hidden: bool,
+    last_selection: HashSet<u64>,
 }
 
 impl Default for Visibility {
-    fn default() -> Self { Self { hidden: true } }
+    fn default() -> Self { Self { hidden: true, last_selection: HashSet::new() } }
 }
 
 impl Visibility {
@@ -553,7 +652,7 @@ fn long_names_keep_sidebar_actions_compact() -> std::io::Result<()> {
                     "{:?}",
                     body.min_rect()
                 );
-                assert!(body.min_rect().height() < 420., "{:?}", body.min_rect());
+                assert!(body.min_rect().height() < 500., "{:?}", body.min_rect());
             });
         });
     }
