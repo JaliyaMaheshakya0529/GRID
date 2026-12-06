@@ -603,6 +603,7 @@ impl Active {
                 StrokeKind::Inside,
             );
             let painter = &painter.with_clip_rect(header.intersect(painter.clip_rect()));
+            if header.height() < 14. { continue; }
             let center = toggle.center();
             let size = (header.height() * 0.13).clamp(3., 6.);
             let chip = Rect::from_center_size(center, Vec2::splat(header.height() * 0.64));

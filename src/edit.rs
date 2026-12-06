@@ -229,6 +229,20 @@ impl Grid {
                     if !paths.is_empty() {
                         match set_file_clipboard(&paths, matches!(command, Command::Cut)) {
                             Ok(()) => {
+                                self.cut.clear();
+                                if matches!(command, Command::Cut) {
+                                    self.cut.extend(paths.iter().cloned());
+                                    self.cut_cards = active.layout.cards.iter()
+                                        .filter(|c| c.present && active.selection.contains(&c.id))
+                                        .map(|c| (active.project.id.clone(),c.id,active.project.root.join(&c.path))).collect();
+                                    self.cut_ids = active.layout.cards.iter()
+                                        .filter(|c| active.selection.contains(&c.id))
+                                        .filter_map(|c| {
+                                            let full = active.project.root.join(&c.path);
+                                            c.identity.or_else(|| super::hidden_items::identity(&full)).map(|id| (full,id))
+                                        }).collect();
+                                    self.cut_sequence = sequence();
+                                }
                                 self.status = format!(
                                     "{} {} file(s).",
                                     if matches!(command, Command::Cut) {
@@ -247,13 +261,26 @@ impl Grid {
                     if self.active.is_some() {
                         match read_file_clipboard() {
                             Ok((paths, moving)) if !paths.is_empty() => {
+                                let paths = if moving && self.cut_sequence != 0 && self.cut_sequence == sequence() {
+                                    self.cut_cards.iter().filter(|(_,_,p)| self.cut.contains(p)).map(|(_,_,p)| p.clone()).collect()
+                                } else { paths };
+                                if paths.is_empty() { self.status = "No remaining cut items.".into(); return; }
                                 self.move_import = moving;
                                 self.picker_import = paths;
                                 self.paste_import = !moving;
                                 self.list = false;
                             }
                             Ok(_) => {
-                                self.status = "No files on the clipboard.".into();
+                                let root = self.active.as_ref().unwrap().project.root.clone();
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                self.images.push(rx);
+                                let repaint = ctx.clone();
+                                let expected = sequence();
+                                self.list = false;
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(paste_image(&root, expected));
+                                    repaint.request_repaint();
+                                });
                             }
                             Err(error) => self.status = format!("Could not paste files: {error}"),
                         }
@@ -440,5 +467,281 @@ mod tests {
             Some(TextCommand::Input(egui::Event::Paste("new name".into()))),
         );
         assert_eq!(value, "new name");
+    }
+}
+fn sequence() -> u32 {
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+fn paste_image(root: &std::path::Path, expected: u32) -> Result<std::path::PathBuf, String> {
+    if sequence() != expected {
+        return Err("Clipboard changed. Paste again.".into());
+    }
+    let data = arboard::Clipboard::new()
+        .and_then(|mut c| c.get_image())
+        .map_err(|e| format!("No readable files or image on the clipboard. {e}"))?;
+    save_image(root, data).map_err(|e| format!("Could not save clipboard image. {e}"))
+}
+
+fn save_image(
+    root: &std::path::Path,
+    data: arboard::ImageData<'_>,
+) -> std::io::Result<std::path::PathBuf> {
+    let invalid = || std::io::Error::other("Invalid clipboard image");
+    let w = u32::try_from(data.width).map_err(|_| invalid())?;
+    let h = u32::try_from(data.height).map_err(|_| invalid())?;
+    if w == 0
+        || h == 0
+        || data
+            .width
+            .checked_mul(data.height)
+            .and_then(|n| n.checked_mul(4))
+            != Some(data.bytes.len())
+    {
+        return Err(invalid());
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".grid-import-")
+        .tempfile_in(root)?;
+    image::write_buffer_with_format(
+        temp.as_file_mut(),
+        &data.bytes,
+        w,
+        h,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(std::io::Error::other)?;
+    temp.as_file().sync_all()?;
+    let suffix = temp.path().file_name().unwrap().to_string_lossy();
+    let path = root.join(format!(
+        "Clipboard {}.png",
+        suffix.trim_start_matches(".grid-import-")
+    ));
+    temp.persist_noclobber(&path)?;
+    Ok(path)
+}
+
+impl Grid {
+    pub(super) fn poll_clipboard(&mut self, ctx: &egui::Context) {
+        if !self.cut.is_empty() {
+            if sequence() != self.cut_sequence {
+                self.cut.clear();
+            } else if self.keyboard_available(ctx)
+                && focused_editor(ctx).is_none()
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                if let Ok(_guard) = clipboard_win::Clipboard::new_attempts(3)
+                    && sequence() == self.cut_sequence
+                {
+                    let _ = clipboard_win::raw::empty();
+                }
+                self.cut.clear();
+            } else {
+                if let Some(a) = &self.active {
+                    for (project, key, path) in &mut self.cut_cards {
+                        if project != &a.project.id || !self.cut.contains(path) {
+                            continue;
+                        }
+                        let Some(&index) = a.by_id.get(key) else {
+                            continue;
+                        };
+                        let card = &a.layout.cards[index];
+                        if !card.present
+                            || path.strip_prefix(&a.project.root).ok() == Some(card.path.as_path())
+                        {
+                            continue;
+                        }
+                        if let Some(id) = card.identity
+                            && self.cut_ids.get(path) == Some(&id)
+                        {
+                            self.cut.remove(path);
+                            self.cut_ids.remove(path);
+                            *path = a.project.root.join(&card.path);
+                            self.cut.insert(path.clone());
+                            self.cut_ids.insert(path.clone(), id);
+                        }
+                    }
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(350));
+            }
+        }
+        if self.cut.is_empty() {
+            self.cut_ids.clear();
+            self.cut_cards.clear();
+        }
+        self.images.retain(|rx| {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.status = format!("Added {}", path.file_name().unwrap().to_string_lossy());
+                    if let Some(a) = &mut self.active
+                        && path.parent() == Some(a.project.root.as_path())
+                    {
+                        a.restart_scan(ctx);
+                        if let Ok(relative) = path.strip_prefix(&a.project.root) {
+                            a.add_file(relative.to_owned(), None);
+                            if let Some(&i) = a.by_path.get(relative) {
+                                let id = a.layout.cards[i].id;
+                                a.separate_canvas_items(&[id], false, false);
+                                a.select(id, false);
+                            }
+                            a.mark_edited(ctx);
+                        }
+                    }
+                }
+                Ok(Err(e)) => self.status = e,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Err(_) => self.status = "Clipboard import interrupted.".into(),
+            }
+            false
+        });
+    }
+
+    pub(super) fn complete_moves(
+        &mut self,
+        destination: &str,
+        moved: &std::collections::HashSet<std::path::PathBuf>,
+        ctx: &egui::Context,
+    ) -> Vec<(std::path::PathBuf, super::Layout)> {
+        let mut sources = Vec::new();
+        for source in moved {
+            self.cut.remove(source);
+        }
+        for project in &self.settings.projects {
+            if project.id == destination || !moved.iter().any(|p| p.starts_with(&project.root)) {
+                continue;
+            }
+            let mut prune = |layout: &mut super::Layout| {
+                sources.push((project.root.clone(), layout.clone()));
+                layout.remove_matching(|p| {
+                    project.root.join(p).ancestors().any(|p| moved.contains(p))
+                });
+            };
+            if let Some(active) = &mut self.active
+                && active.project.id == project.id
+            {
+                prune(&mut active.layout);
+                active.refresh_indexes_after_removal(ctx);
+                active.mark_edited(ctx);
+            } else {
+                let file = self
+                    .data
+                    .join("layouts")
+                    .join(format!("{}.json", project.id));
+                if let Err(e) = super::storage::load(&file).and_then(|mut layout| {
+                    prune(&mut layout);
+                    super::storage::save(&file, &layout)
+                }) {
+                    self.status =
+                        format!("Moved files but could not update {}. {e}", project.name());
+                }
+            }
+        }
+        sources
+    }
+}
+#[test]
+fn clipboard_assets_and_cross_workspace_cleanup() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ctx = egui::Context::default();
+    let mut grid = Grid::open(tmp.path().join("data"), &ctx, std::time::Instant::now())?;
+    let root = tmp.path().join("source");
+    let dest = tmp.path().join("dest");
+    std::fs::create_dir(&root)?;
+    std::fs::create_dir(&dest)?;
+    grid.add_project(root.clone(), false, &ctx);
+    let pixels = [4, 5, 6, 170];
+    let image = || arboard::ImageData {
+        width: 1,
+        height: 1,
+        bytes: pixels.as_slice().into(),
+    };
+    let first = save_image(&root, image())?;
+    let second = save_image(&root, image())?;
+    let third = save_image(&root, image())?;
+    assert_ne!(first, second);
+    assert_eq!(image::open(&first).unwrap().into_rgba8().into_raw(), pixels);
+    let active = grid.active.as_mut().unwrap();
+    for path in [&first, &second, &third] {
+        active.add_file(path.file_name().unwrap().into(), None);
+    }
+    active.select(active.layout.cards[0].id, false);
+    active.select(active.layout.cards[2].id, true);
+    active.layout.wires.push(super::storage::Wire {
+        from: active.layout.cards[0].id,
+        to: active.layout.cards[2].id,
+        label: "pair".into(),
+    });
+    active.group_selection(&ctx, None);
+    active.layout.folders[0].name = "Custom".into();
+    active.mark_edited(&ctx);
+    grid.add_project(dest.clone(), false, &ctx);
+    grid.move_import = true;
+    grid.import_drop(vec![first.clone(), third], [0., 0.], false, &ctx);
+    let start = std::time::Instant::now();
+    while !grid.imports.is_empty() {
+        grid.finish_imports(&ctx);
+        assert!(start.elapsed().as_secs() < 15);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!first.exists() && second.exists(), "{}", grid.status);
+    assert_eq!(grid.active.as_ref().unwrap().layout.cards.len(), 2);
+    assert_eq!(grid.active.as_ref().unwrap().layout.wires[0].label, "pair");
+    assert_eq!(
+        grid.active.as_ref().unwrap().layout.folders[0].name,
+        "Custom"
+    );
+    grid.add_project(root, false, &ctx);
+    assert_eq!(grid.active.as_ref().unwrap().layout.cards.len(), 1);
+    Ok(())
+}
+pub(super) fn transfer_links(
+    dest: &mut super::Layout,
+    root: &std::path::Path,
+    src: &super::Layout,
+    transferred: &std::collections::HashMap<std::path::PathBuf, u64>,
+) {
+    let ids: std::collections::HashMap<_, _> = src
+        .cards
+        .iter()
+        .filter_map(|c| transferred.get(&root.join(&c.path)).map(|&id| (c.id, id)))
+        .collect();
+    for group in &src.folders {
+        let members: std::collections::HashSet<_> = group
+            .members
+            .iter()
+            .filter_map(|id| ids.get(id).copied())
+            .filter(|id| !dest.folders.iter().any(|g| g.members.contains(id)))
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        if let Some(existing) = dest
+            .folders
+            .iter_mut()
+            .find(|g| g.name == group.name && g.import_category == group.import_category)
+        {
+            existing.members.extend(members);
+            existing.expanded = true;
+        } else {
+            dest.folders.push(super::storage::VirtualFolder {
+                hidden_key: None,
+                members,
+                expanded: true,
+                ..group.clone()
+            });
+        }
+    }
+    for wire in &src.wires {
+        if let (Some(&from), Some(&to)) = (ids.get(&wire.from), ids.get(&wire.to))
+            && from != to
+            && !dest.wires.iter().any(|w| w.other(from) == Some(to))
+        {
+            dest.wires.push(super::storage::Wire {
+                from,
+                to,
+                label: wire.label.clone(),
+            });
+        }
     }
 }

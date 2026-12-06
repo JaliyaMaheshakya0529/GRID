@@ -150,8 +150,9 @@ impl Grid {
                     .min(count.saturating_sub(1));
                 let mut index = 0;
                 egui::ScrollArea::vertical()
-                    .max_height(310.0)
-                    .auto_shrink([false, true])
+                    .min_scrolled_height((ctx.viewport_rect().height()-150.).clamp(40.,310.))
+                    .max_height((ctx.viewport_rect().height()-150.).clamp(40.,310.))
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                             let mut has_results = false;
@@ -333,4 +334,29 @@ fn palette_arrows_and_enter_run_the_highlighted_command() {
     send(&mut grid, vec![key(Key::Enter, Modifiers::NONE)]);
     assert!(grid.option_search.is_none());
     assert!(grid.list);
+}
+#[test]
+fn palette_size_survives_search_and_resize() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut grid = Grid::open(tmp.path().join("data"), &ctx, std::time::Instant::now()).unwrap();
+    for (w, h) in [(1200., 800.), (750., 460.), (420., 330.)] {
+        let mut baseline = None;
+        for query in ["", "new project", "no-such-command", ""] {
+            grid.option_search = Some(query.into());
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| grid.option_search_dialog(ctx),
+                );
+            }
+            let size = ctx.memory(|m| m.area_rect(egui::Id::new("option-search")).unwrap().size());
+            assert!(size.x <= w && size.y <= h, "{size:?}");
+            assert_eq!(*baseline.get_or_insert(size), size);
+        }
+    }
 }

@@ -276,14 +276,54 @@ impl Grid {
         ui.separator();
         ui.label(design::heading(theme, "Groups", 15.));
         let groups = &active.layout.folders;
-        if groups.iter().any(|g| !g.members.is_empty() && !ids.is_subset(&g.members)) {
-            egui::ComboBox::from_id_salt("group-destination")
-                .width(ui.available_width())
-                .height(240.)
-                .selected_text("Move to group…")
-                .show_ui(ui, |ui| {
-                    action = super::workspace::group_destinations(ui, active, ids);
+        let count = groups
+            .iter()
+            .filter(|g| !g.members.is_empty() && !ids.is_subset(&g.members))
+            .count();
+        if count > 0 {
+            let icon = ui.id().with("group-picker-chevron");
+            let button = design::secondary("Move to group…")
+                .truncate()
+                .min_size(vec2(ui.available_width(), 34.))
+                .right_text(egui::Atom::custom(icon, vec2(14., 14.)))
+                .atom_ui(ui);
+            let trigger = &button.response;
+            let frame = egui::Frame::popup(ui.style());
+            let margins = frame.total_margin().sum();
+            let content_width = (trigger.rect.width() - margins.x).max(0.);
+            let viewport = ui.ctx().viewport_rect();
+            let rows_height = count as f32 * 30. + count.saturating_sub(1) as f32 * 4.;
+            let height = rows_height.min((viewport.height() - 72. - margins.y).max(30.));
+            let y = trigger.rect.bottom().min(viewport.bottom() - height - margins.y - 8.);
+            let anchor = egui::Rect::from_min_size(
+                pos2(trigger.rect.left(), y),
+                vec2(trigger.rect.width(), 0.),
+            );
+            let popup = egui::Popup::menu(trigger)
+                .id(ui.id().with("group-picker"))
+                .anchor(anchor)
+                .frame(frame)
+                .width(trigger.rect.width())
+                .show(|ui| {
+                    ui.set_width(content_width);
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            action = super::workspace::group_destinations(ui, active, ids);
+                        });
                 });
+            if let Some(rect) = button.rect(icon) {
+                let center = rect.center();
+                let direction = if popup.is_some() { -1. } else { 1. };
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        center + vec2(-4., -2. * direction),
+                        center + vec2(0., 2. * direction),
+                        center + vec2(4., -2. * direction),
+                    ],
+                    egui::Stroke::new(1.5_f32, ui.style().interact(trigger).fg_stroke.color),
+                ));
+            }
         }
         let removable = groups.iter().any(|group| !ids.is_disjoint(&group.members));
         let width = ui.available_width();
@@ -331,11 +371,34 @@ impl Grid {
         let width = (content.width() - GUTTER * 2.).clamp(100., 360.);
         let brief = self.status.starts_with("Renamed to ")
             || (self.status.starts_with("Added ") && !self.status.contains("  •  "));
+        let now = ctx.input(|i| i.time);
+        let bottom = ctx.memory(|m| m.area_rect(egui::Id::new("recycle-progress"))).filter(|_| self.deletion.is_some()).map_or(content.bottom()-68., |r| r.top()-8.);
+        let history = timer.with("recent");
+        let recent = ctx.data_mut(|d| {
+            let entries = d.get_temp_mut_or_default::<Vec<(String,f64)>>(history);
+            entries.retain(|(msg,t)| now-*t < 5. && msg != &self.status);
+            entries.push((self.status.clone(),now));
+            if entries.len()>4 { entries.remove(0); }
+            entries.clone()
+        });
         let card = egui::Area::new(egui::Id::new("workspace-notification"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Debug)
             .pivot(egui::Align2::RIGHT_BOTTOM)
-            .fixed_pos(pos2(content.right() - GUTTER, content.bottom() - 68.))
+            .fixed_pos(pos2(content.right() - GUTTER, bottom))
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.;
+                if recent.len()>1 {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    egui::ScrollArea::vertical().id_salt("recent").stick_to_bottom(true)
+                        .max_height((content.height()*0.5-90.).max(40.)).show(ui, |ui| {
+                            for (message,_) in &recent[..recent.len()-1] {
+                                design::floating_frame(theme).show(ui, |ui| {
+                                    ui.set_width(width-26.);
+                                    ui.add(egui::Label::new(message).wrap());
+                                });
+                            }
+                        });
+                }
                 design::floating_frame(theme).show(ui, |ui| {
                     ui.set_width(width - 26.);
                     ui.horizontal_top(|ui| {
@@ -344,6 +407,7 @@ impl Grid {
                             ui.add(egui::Label::new(&self.status).wrap());
                         });
                         if dismiss.clicked() {
+                            ctx.data_mut(|d| d.remove::<Vec<(String,f64)>>(history));
                             self.status.clear();
                         }
                     });
@@ -679,4 +743,96 @@ fn long_names_keep_sidebar_actions_compact() -> std::io::Result<()> {
         assert_eq!(row_gap > 20., width < 200.);
     }
     Ok(())
+}
+#[test]
+fn group_popup_and_notification_stack_fit_viewport() {
+    for count in [3, 40] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut grid =
+            Grid::open(tmp.path().join("data"), &ctx, std::time::Instant::now()).unwrap();
+        grid.add_project(tmp.path().to_owned(), false, &ctx);
+        let a = grid.active.as_mut().unwrap();
+        for i in 0..count {
+            a.add_file(format!("{i}.txt").into(), Some([i as f32 * 350., 0.]));
+            a.group_selection(&ctx, None);
+            a.layout.folders.last_mut().unwrap().name = format!("Destination {i}");
+        }
+        a.add_file("selected.txt".into(), Some([0., 500.]));
+        let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(750., 460.));
+        let popup_id = std::cell::Cell::new(egui::Id::NULL);
+        let trigger_width = std::cell::Cell::new(0.);
+        let draw = |grid: &mut Grid, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::right("test")
+                        .exact_width(245.)
+                        .show(ctx, |ui| {
+                            ui.add_space(180.);
+                            popup_id.set(ui.id().with("group-picker"));
+                            trigger_width.set(ui.available_width());
+                            grid.selection_actions(ui, grid.theme);
+                        });
+                    grid.notifications(ctx, screen);
+                },
+            )
+        };
+        let texts = |out: egui::FullOutput| {
+            out.shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) if s.clip_rect.contains(t.pos + t.galley.size() * 0.5) => {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        grid.status.clear();
+        let pos = texts(draw(&mut grid, vec![]))
+            .into_iter()
+            .find(|(s, _)| s.starts_with("Move to group"))
+            .unwrap()
+            .1;
+        for pressed in [true, false] {
+            let _ = draw(
+                &mut grid,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        for _ in 0..3 {
+            let _ = draw(&mut grid, vec![]);
+        }
+        let items = texts(draw(&mut grid, vec![]));
+        let visible = items
+            .iter()
+            .filter(|(s, _)| s.starts_with("Destination"))
+            .count();
+        assert!(visible >= 3 && visible <= count, "{items:?}");
+        let popup_rect = ctx.memory(|m| m.area_rect(popup_id.get())).unwrap();
+        assert!((popup_rect.width() - trigger_width.get()).abs() <= 1., "{popup_rect:?}");
+        assert!(screen.contains_rect(popup_rect), "{popup_rect:?}");
+        grid.status = "First message".into();
+        let _ = draw(&mut grid, vec![]);
+        grid.status = "Second message".into();
+        for _ in 0..3 {
+            let _ = draw(&mut grid, vec![]);
+        }
+        let items = texts(draw(&mut grid, vec![]));
+        let y = |label: &str| items.iter().find(|(s, _)| s == label).unwrap().1.y;
+        assert!(y("First message") < y("Second message"));
+    }
 }

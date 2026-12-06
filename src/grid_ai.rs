@@ -302,6 +302,7 @@ pub(super) fn import_name(
 
 #[derive(Clone)]
 struct Item {
+    identity: Option<(u32,u64)>,
     id: u64,
     relative: PathBuf,
     path: PathBuf,
@@ -327,6 +328,7 @@ impl Item {
         }
         Some(Self {
             id,
+            identity: super::hidden_items::identity(&path),
             relative: card.path.clone(),
             path,
             stamp,
@@ -335,7 +337,7 @@ impl Item {
 
     fn current(&self, active: &Active) -> bool {
         Self::snapshot(active, self.id).is_some_and(|item| {
-            item.relative == self.relative && item.path == self.path && item.stamp == self.stamp
+            item.identity == self.identity && item.relative == self.relative && item.path == self.path && item.stamp == self.stamp
         })
     }
 }
@@ -346,6 +348,7 @@ enum Update {
 }
 
 pub(super) struct Review {
+    retry: Option<(std::time::Instant,u8,String)>,
     project: String,
     item: Item,
     stem: String,
@@ -388,7 +391,7 @@ impl Review {
                             self.stem = name;
                             self.progress = 1.0;
                         }
-                        Ok(Some(_)) => self.error = Some("The file changed. Reopen Rename.".into()),
+                        Ok(Some(_)) => self.error = Some("The file changed during analysis. Generate a new suggestion.".into()),
                         Ok(None) => {
                             self.error =
                                 Some("No usable title found. Type a name or try again.".into())
@@ -427,6 +430,7 @@ impl Grid {
         }
         let active = self.active.as_ref().unwrap();
         self.ai_review = Some(Review {
+            retry: None,
             project: active.project.id.clone(),
             stem: item
                 .path
@@ -644,6 +648,10 @@ impl Grid {
             }
             let clicked = icon.on_hover_text(hint).clicked();
             if clicked {
+                if !busy && let Some(fresh) = Item::snapshot(active, review.item.id)
+                    && fresh.identity.is_some() && fresh.identity == review.item.identity {
+                    review.item = fresh;
+                }
                 if busy {
                     review.pending = None;
                     review.progress = 0.0;
@@ -651,7 +659,7 @@ impl Grid {
                     review.auto_apply = !self.settings.review_ai_names;
                     review.generate(self.ai_runtime.client(), ctx.clone());
                 } else {
-                    review.error = Some("The file changed. Reopen Rename.".into());
+                    review.error = Some("The file changed during analysis. Generate a new suggestion.".into());
                 }
             }
             if review.progress > 0.0 {
@@ -690,7 +698,17 @@ impl Grid {
         if cancel {
             return;
         }
-        if editor.inner {
+        let now = std::time::Instant::now();
+        if review.retry.as_ref().is_some_and(|(_,_,stem)| *stem != review.stem || review.pending.is_some()) {
+            review.retry = None;
+        }
+        if let Some((at,_,_)) = &review.retry { ctx.request_repaint_after(at.saturating_duration_since(now)); }
+        if editor.inner || review.retry.as_ref().is_some_and(|(at,_,_)| now >= *at) {
+            let attempt = review.retry.take().map_or(0, |(_,n,_)| n);
+            if let Some(fresh) = Item::snapshot(active, review.item.id)
+                && fresh.identity.is_some() && fresh.identity == review.item.identity {
+                review.item = fresh;
+            }
             match rename_card(active, &review.item, &review.stem, ctx) {
                 Ok(new) => {
                     self.thumbnails.invalidate(&review.item.path);
@@ -701,7 +719,15 @@ impl Grid {
                     );
                     return;
                 }
-                Err(error) => review.error = Some(error.to_string()),
+                Err(error) => {
+                    if attempt < 5 && (matches!(error.raw_os_error(), Some(2|3|5|32|33)) || !review.item.current(active)) {
+                        if attempt == 0 { active.restart_scan(ctx); }
+                        let delay = std::time::Duration::from_millis(100 << attempt);
+                        review.retry = Some((now + delay, attempt+1, review.stem.clone()));
+                        review.error = Some("Waiting for the file…".into());
+                        ctx.request_repaint_after(delay);
+                    } else { review.error = Some(error.to_string()); }
+                },
             }
         }
         self.ai_review = Some(review);
@@ -715,10 +741,19 @@ fn rename_card(
     stem: &str,
     ctx: &egui::Context,
 ) -> io::Result<PathBuf> {
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
+    };
+    // Hold DELETE access without sharing deletion until validation and rename finish.
+    let file = fs::OpenOptions::new()
+        .access_mode(0x10080)
+        .share_mode(3)
+        .custom_flags(0x00200000)
+        .open(&item.path)?;
     if !item.current(active) {
         return Err(io::Error::other(
-            "The file changed after analysis. Reopen Rename.",
+            "The original file is unavailable or was replaced. Check the file before trying again.",
         ));
     }
     let old = &item.path;
@@ -728,7 +763,7 @@ fn rename_card(
             .chain(Some(0))
             .collect::<Vec<_>>()
     };
-    let old_wide = wide(old);
+
     for number in 1..=10_000 {
         let name = filename(old, stem, number)?;
         let relative = item.relative.with_file_name(&name);
@@ -742,7 +777,28 @@ fn rename_card(
             continue;
         }
         let new = old.with_file_name(name);
-        if unsafe { MoveFileExW(old_wide.as_ptr(), wide(&new).as_ptr(), 0) } != 0 {
+        let name = wide(&new);
+        let bytes = size_of::<FILE_RENAME_INFO>() + name.len() * 2;
+        // Zeroed, pointer-aligned header followed by a variable length UTF-16 name.
+        // ReplaceIfExists stays false, including when Explorer races the collision check.
+        let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        let renamed = unsafe {
+            (*info).FileNameLength = ((name.len() - 1) * 2) as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+                name.len(),
+            );
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileRenameInfo,
+                info.cast(),
+                bytes as u32,
+            )
+        };
+        if renamed != 0 {
+            drop(file);
             if active
                 .layout
                 .visibility
@@ -751,8 +807,7 @@ fn rename_card(
             {
                 active.layout.visibility.restore_file(&relative);
             }
-            let changed = active.apply_rename(old, &new);
-            debug_assert!(changed, "rename must preserve the current card");
+            active.apply_rename(old, &new);
             active.restart_scan(ctx);
             active.mark_edited(ctx);
             return Ok(new);
@@ -815,6 +870,12 @@ mod tests {
         tx.send(Update::Done(Ok(Some("stale".into())))).unwrap();
         draw(&mut grid, vec![egui::Event::Text("Custom".into())]);
         assert_eq!(grid.ai_review.as_ref().unwrap().stem, "Custom");
+        let external = project.join("external.bin");
+        fs::rename(project.join("old.bin"), &external)?;
+        fs::write(&external,b"updated by another app")?;
+        grid.active.as_mut().unwrap().apply_rename(&project.join("old.bin"),&external);
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = fs::OpenOptions::new().read(true).share_mode(3).open(&external)?;
         draw(
             &mut grid,
             vec![egui::Event::Key {
@@ -825,7 +886,11 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        assert!(project.join("Custom.bin").is_file());
+        assert!(grid.ai_review.as_ref().unwrap().retry.is_some());
+        drop(lock);
+        std::thread::sleep(Duration::from_millis(120));
+        draw(&mut grid,vec![]);
+        assert_eq!(fs::read(project.join("Custom.bin"))?,b"updated by another app");
         grid.ai_rename(id, &ctx);
         for _ in 0..4 {
             draw(&mut grid, vec![]);
@@ -902,7 +967,7 @@ mod tests {
         grid.restore_draft(id + 1);
         tx.send(Update::Done(Ok(Some("automatic".into())))).unwrap();
         grid.poll_renames(&ctx);
-        assert_eq!(fs::read(project.join("automatic.bin"))?, b"data");
+        assert_eq!(fs::read(project.join("automatic.bin"))?, b"updated by another app");
         assert!(!grid.editing_name(id));
         Ok(())
     }

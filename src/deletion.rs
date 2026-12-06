@@ -149,10 +149,10 @@ impl Grid {
         if state.job.is_some() {
             let done = state.completed.load(std::sync::atomic::Ordering::Relaxed);
             let total = state.targets.len();
-            egui::Area::new("recycle-progress".into()).order(egui::Order::Foreground)
-                .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16., -16.)).show(ctx, |ui| {
+            egui::Area::new("recycle-progress".into()).order(egui::Order::Debug)
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-super::inspector::GUTTER, -68.)).show(ctx, |ui| {
                     design::floating_frame(self.theme).show(ui, |ui| {
-                        ui.set_width(250.);
+                        ui.set_width((ctx.viewport_rect().width()-2.*super::inspector::GUTTER).clamp(100.,360.)-26.);
                         ui.label(format!("Moving to Recycle Bin · {done}/{total}"));
                         ui.add(egui::ProgressBar::new(done as f32 / total as f32).animate(true));
                     });

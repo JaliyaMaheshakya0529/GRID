@@ -96,7 +96,24 @@ impl Active {
         std::thread::spawn(move || {
             let snapshots = paths
                 .iter()
-                .map(|path| storage::scan_scope(&root, path, &excluded))
+                .map(|path| {
+                    let mut scan = storage::scan_scope(&root, path, &excluded);
+                    for delay in [80,240] {
+                        if scan.unreadable.is_empty() && scan.identities.len()==scan.files.len() { break; }
+                        std::thread::sleep(Duration::from_millis(delay));
+                        if !scan.unreadable.is_empty() {
+                            scan = storage::scan_scope(&root,path,&excluded);
+                        } else {
+                            for (file,_) in &scan.files {
+                                if !scan.identities.contains_key(file)
+                                    && let Some(id) = super::hidden_items::identity(&root.join(file)) {
+                                    scan.identities.insert(file.clone(),id);
+                                }
+                            }
+                        }
+                    }
+                    scan
+                })
                 .collect();
             let _ = sender.send(snapshots);
             repaint.request_repaint();
@@ -149,6 +166,8 @@ impl Active {
                 self.pending_rename = None;
                 if self.apply_rename(old, new) {
                     self.mark_edited(ctx);
+                    // A running snapshot can still contain the old path and ID.
+                    self.scan_again |= self.pending_scan.is_some();
                 }
             }
             (EventKind::Modify(ModifyKind::Name(RenameMode::From)), [old]) => {
@@ -160,6 +179,8 @@ impl Active {
                     && self.apply_rename(&old, new)
                 {
                     self.mark_edited(ctx);
+                    // A running snapshot can still contain the old path and ID.
+                    self.scan_again |= self.pending_scan.is_some();
                 }
             }
             _ => self.pending_rename = None,
@@ -343,8 +364,32 @@ impl Active {
                 activity |= self.folders.insert(folder);
             }
         }
+        let mut known = std::collections::HashMap::new();
+        if snapshot.identities.keys().any(|p| !self.by_path.contains_key(p)) {
+            for card in &self.layout.cards {
+                if let Some(id) = card.identity {
+                    known.entry(id).and_modify(|v| *v = None).or_insert(Some(card.id));
+                }
+            }
+        }
+        // Match moves before registering replacements at their former paths.
+        for (path, id) in &snapshot.identities {
+            if self.by_path.contains_key(path) || self.ignores(path) || !covered(path, &self.pending_paths) { continue; }
+            if let Some(Some(key)) = known.get(id) {
+                let old = self.project.root.join(&self.layout.cards[self.by_id[key]].path);
+                let new = self.project.root.join(path);
+                if (old.as_os_str().eq_ignore_ascii_case(new.as_os_str())
+                    || old.try_exists().is_ok_and(|exists| !exists)
+                    || super::hidden_items::identity(&old).is_some_and(|other| other != *id))
+                    && self.apply_rename(&old, &new) {
+                    saved_layout_changed = true;
+                    activity = true;
+                }
+            }
+        }
         for (path, stamp) in snapshot.files {
-            saved_layout_changed |= self.reconcile_hidden(&path);
+            let identity = snapshot.identities.get(&path).copied();
+            saved_layout_changed |= self.reconcile_hidden_id(&path,identity);
             if self.ignores(&path) || !covered(&path, &self.pending_paths) {
                 continue;
             }
@@ -355,11 +400,17 @@ impl Active {
                     activity = true;
                     invalidate(&path);
                 }
+                if identity.is_some() && identity != card.identity {
+                    card.identity = identity;
+                    invalidate(&path);
+                    saved_layout_changed = true;
+                }
                 card.present = true;
                 card.stamp = stamp.or(card.stamp);
             } else {
                 self.add_file(path, None);
                 if let Some(card) = self.layout.cards.last_mut() {
+                    card.identity = identity;
                     card.stamp = stamp;
                     added.push(card.id);
                 }
@@ -383,4 +434,90 @@ impl Active {
         }
         self.activity |= self.scanned && activity;
     }
+}
+#[test]
+fn missed_move_canvas_keys_and_missing_card() -> std::io::Result<()> {
+    use super::Grid;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root)?;
+    std::fs::write(root.join("one.txt"), "sample")?;
+    let ctx = egui::Context::default();
+    let mut grid = Grid::open(tmp.path().join("data"), &ctx, Instant::now())?;
+    grid.add_project(root.clone(), false, &ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let a = grid.active.as_mut().unwrap();
+    let scan = || storage::scan_scope(&root, std::path::Path::new(""), &[]);
+    a.apply_snapshot(scan(), &ctx);
+    let id = a.layout.cards[0].id;
+    std::fs::create_dir(root.join("sub"))?;
+    std::fs::rename(root.join("one.txt"), root.join("sub/two.txt"))?;
+    a.apply_snapshot(scan(), &ctx);
+    assert_eq!(a.layout.cards.len(), 1);
+    assert_eq!(a.layout.cards[0].id, id);
+    assert_eq!(a.layout.cards[0].name(), "two.txt");
+    std::fs::remove_file(root.join("sub/two.txt"))?;
+    a.apply_snapshot(scan(), &ctx);
+    let frame = eframe::Frame::_new_kittest();
+    let run = |grid: &mut Grid, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400., 360.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| grid.canvas(ui, ctx, &frame));
+            },
+        )
+    };
+    let _ = run(&mut grid, vec![]);
+    for (key, target) in [
+        (egui::Key::Plus, 1.25),
+        (egui::Key::Minus, 1.),
+        (egui::Key::Num0, 1.),
+    ] {
+        let _ = run(
+            &mut grid,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+        );
+        assert_eq!(grid.active.as_ref().unwrap().layout.zoom, Some(target));
+        assert_eq!(ctx.zoom_factor(), 1.);
+    }
+    let out = run(&mut grid, vec![]);
+    let pos = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Remove" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap();
+    for pressed in [true, false] {
+        let _ = run(
+            &mut grid,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(grid.active.as_ref().unwrap().layout.cards.is_empty());
+    Ok(())
 }

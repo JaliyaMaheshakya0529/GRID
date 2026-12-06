@@ -201,6 +201,8 @@ impl Layout {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Card {
+    #[serde(default)]
+    pub identity: Option<(u32,u64)>,
     pub id: u64,
     pub path: PathBuf,
     pub point: [f32; 2],
@@ -361,6 +363,7 @@ pub fn scan(root: &Path) -> Scan {
 }
 
 pub struct Snapshot {
+    pub identities: std::collections::HashMap<PathBuf,(u32,u64)>,
     pub scope: PathBuf,
     pub files: Vec<(PathBuf, Option<FileStamp>)>,
     pub folders: Vec<PathBuf>,
@@ -405,6 +408,7 @@ pub fn project_exclusions(root: &Path, data: &Path) -> Vec<PathBuf> {
 pub fn scan_scope(root: &Path, scope: &Path, excluded: &[PathBuf]) -> Snapshot {
     let full_path = root.join(scope);
     let mut snapshot = Snapshot {
+        identities: Default::default(),
         scope: scope.to_owned(),
         files: Vec::new(),
         folders: Vec::new(),
@@ -416,6 +420,16 @@ pub fn scan_scope(root: &Path, scope: &Path, excluded: &[PathBuf]) -> Snapshot {
     }
     match fs::symlink_metadata(&full_path) {
         Ok(metadata) if metadata.is_file() => {
+            // Windows also resolves the old spelling after a case-only rename.
+            // Never register that alias as a second file from a delayed event.
+            if let Ok(actual) = full_path.canonicalize()
+                && actual.file_name() != scope.file_name()
+                && actual.file_name().zip(scope.file_name()).is_some_and(|(a,b)| a.eq_ignore_ascii_case(b))
+            {
+                snapshot.missing = true;
+                return snapshot;
+            }
+            if let Some(id) = super::hidden_items::identity(&full_path) { snapshot.identities.insert(scope.to_owned(), id); }
             snapshot
                 .files
                 .push((scope.to_owned(), FileStamp::from_metadata(&metadata)));
@@ -457,6 +471,7 @@ pub fn scan_scope(root: &Path, scope: &Path, excluded: &[PathBuf]) -> Snapshot {
                         .ok()
                         .as_ref()
                         .and_then(FileStamp::from_metadata);
+                    if let Some(id) = super::hidden_items::identity(entry.path()) { snapshot.identities.insert(path.to_owned(), id); }
                     snapshot.files.push((path.to_owned(), stamp));
                 }
             }
@@ -856,6 +871,7 @@ mod tests {
         let mut layout = Layout::default();
         save(&file, &layout)?;
         layout.cards.push(Card {
+            identity: None,
             id: 1,
             path: "Images/photo.png".into(),
             point: [12.0, 90.0],

@@ -1,7 +1,7 @@
 use super::{Active, Grid, Layout, Path, ThumbnailSize, design, egui, preview, storage, vec2};
 use std::{collections::HashSet, io};
 
-fn identity(path: &Path) -> Option<(u32, u64)> {
+pub(super) fn identity(path: &Path) -> Option<(u32, u64)> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -21,13 +21,17 @@ fn identity(path: &Path) -> Option<(u32, u64)> {
 
 impl Active {
     pub(super) fn reconcile_hidden(&mut self, path: &Path) -> bool {
+        if self.layout.visibility.hidden_cards.is_empty() { return false; }
+        self.reconcile_hidden_id(path,identity(&self.project.root.join(path)))
+    }
+    pub(super) fn reconcile_hidden_id(&mut self, path: &Path, current: Option<(u32,u64)>) -> bool {
         let vis = &mut self.layout.visibility;
         if vis.hidden_cards.is_empty() {
             return false;
         }
         if let Some(saved) = vis.hidden_cards.get_mut(path) {
             if saved.identity.is_none() {
-                saved.identity = identity(&self.project.root.join(path));
+                saved.identity = current;
                 return saved.identity.is_some();
             }
             return false;
@@ -35,7 +39,7 @@ impl Active {
         if self.by_path.contains_key(path) {
             return false;
         }
-        let Some(id) = identity(&self.project.root.join(path)) else {
+        let Some(id) = current else {
             return false;
         };
         let old = vis
@@ -300,7 +304,15 @@ impl Grid {
                     design::dialog_header(ui, theme, "Hidden items", "Close hidden items", true);
                 let mut restore = None;
                 if paths.is_empty() {
-                    ui.label("There are no hidden items in this project.");
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(32.);
+                        let (icon, _) = ui.allocate_exact_size(vec2(36.,36.), egui::Sense::hover());
+                        design::chrome_icon(ui.painter(), icon, design::Icon::File, theme.muted);
+                        ui.strong("No hidden items");
+                        ui.colored_label(theme.muted, "Files you hide from the canvas appear here.");
+                        ui.add_space(32.);
+                    });
+                    return (close.clicked(), None, None);
                 }
                 let mut forget = None;
                 let width = ui.available_width() - 14.;
@@ -308,7 +320,7 @@ impl Grid {
                 let cell = (width - (columns - 1) as f32 * ui.spacing().item_spacing.x) / columns as f32;
                 egui::ScrollArea::vertical().auto_shrink([false, false])
                     .max_height(ctx.viewport_rect().height() * 0.66)
-                    .show_rows(ui, 219., paths.len().div_ceil(columns), |ui, rows| {
+                    .show_rows(ui, 238., paths.len().div_ceil(columns), |ui, rows| {
                         for row in rows {
                             ui.horizontal_top(|ui| {
                                 for path in paths.iter().skip(row * columns).take(columns).copied() {
@@ -327,7 +339,7 @@ impl Grid {
                                             if ui.add_sized([ui.available_width(), 30.], design::primary(theme, "Unhide")).clicked() {
                                                 restore = Some(path.to_owned());
                                             }
-                                            if ui.small_button("Remove from list").on_hover_text("Keep the file on disk and permanently omit it from this list").clicked() {
+                                            if ui.add_sized([ui.available_width(),30.], design::secondary("Remove from list")).on_hover_text("Keep the file on disk and permanently omit it from this list").clicked() {
                                                 forget = Some(path.to_owned());
                                             }
                                         }));
@@ -394,7 +406,7 @@ fn explorer_shell_rename_preserves_hidden_card_live_and_after_reopen() -> io::Re
         while !active.layout.visibility.hidden_cards.contains_key(path) {
             active.update_files(&ctx);
             assert!(!active.by_path.contains_key(path));
-            assert!(std::time::Instant::now() < deadline);
+            assert!(std::time::Instant::now() < deadline, "waiting for {path:?}");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     };

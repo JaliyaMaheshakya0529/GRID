@@ -57,6 +57,7 @@ const CELL: Vec2 = vec2(219.0, 136.0);
 const PROJECT_FILE_VERSION: u32 = 2;
 
 struct ImportResult {
+    moving: bool,
     project: String,
     items: Vec<(PathBuf, std::io::Result<storage::Imported>)>,
     point: [f32; 2],
@@ -338,6 +339,7 @@ impl Active {
             20.0 + (index / 6) as f32 * CELL.y,
         ];
         self.layout.cards.push(Card {
+            identity: None,
             id,
             search_text: Card::search_key(&path),
             path: path.clone(),
@@ -386,6 +388,7 @@ impl Active {
                 continue;
             }
             let card = &mut self.layout.cards[index];
+            if card.identity.is_some() && hidden_items::identity(&self.project.root.join(&path)) != card.identity { continue; }
             self.by_path.remove(&card.path);
             self.by_path.insert(path.clone(), index);
             card.search_text = Card::search_key(&path);
@@ -556,6 +559,11 @@ struct Grid {
     export_release: Option<Pos2>,
     canvas_drag_modifiers: Option<egui::Modifiers>,
     canvas_wire_button: bool,
+    cut: std::collections::HashSet<PathBuf>,
+    cut_sequence: u32,
+    cut_cards: Vec<(String,u64,PathBuf)>,
+    cut_ids: std::collections::HashMap<PathBuf,(u32,u64)>,
+    images: Vec<Receiver<Result<PathBuf,String>>>,
     status: String,
     rename_notice: Option<(String, u64, String)>,
     conflicts: std::sync::Arc<
@@ -587,6 +595,7 @@ impl Grid {
     }
 
     fn open(data: PathBuf, ctx: &egui::Context, startup: Instant) -> std::io::Result<Self> {
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut settings: Settings = storage::load(&data.join("settings.json"))?;
         if settings.version > PROJECT_FILE_VERSION {
             return Err(std::io::Error::other(
@@ -659,7 +668,7 @@ impl Grid {
             export_release: None,
             canvas_drag_modifiers: None,
             canvas_wire_button: false,
-            status: String::new(),
+            cut: Default::default(), cut_sequence: 0, cut_cards: Vec::new(), cut_ids: Default::default(), images: Vec::new(), status: String::new(),
             conflicts: Default::default(),
             rename_notice: None,
             imports: Vec::new(),
@@ -841,6 +850,7 @@ impl Grid {
     ) {
         let Some(active) = &self.active else { return };
         let moving = std::mem::take(&mut self.move_import);
+        let expected = if moving && !self.cut.is_empty() { self.cut_ids.clone() } else { Default::default() };
         if paths.is_empty() {
             return;
         }
@@ -909,6 +919,13 @@ impl Grid {
                     let copy_progress =
                         |fraction| progress.phase(ImportPhase::Transferring(Some(fraction)));
                     let result = (|| -> std::io::Result<storage::Imported> {
+                        let verify_source = || -> std::io::Result<()> {
+                            if expected.get(&path).is_some_and(|id| hidden_items::identity(&path) != Some(*id)) {
+                                return Err(std::io::Error::other("Cut file moved or was replaced. Select it again."));
+                            }
+                            Ok(())
+                        };
+                        verify_source()?;
                         if path.is_file() {
                             let root = project.root.canonicalize()?;
                             let src = path.canonicalize()?;
@@ -993,6 +1010,7 @@ impl Grid {
                                         if incoming_stamp != read_stamp(&src) || existing_stamp != read_stamp(&dest) {
                                             return Err(std::io::Error::other("A file changed while preparing the replacement."));
                                         }
+                                        verify_source()?;
                                         organization::replace_file(&root, &path, &dest, moving, copy_progress)?;
                                         return Ok(storage::Imported::Replaced(rel));
                                     }
@@ -1012,6 +1030,7 @@ impl Grid {
                         let name = name_for_import(&mut ai_error);
                         progress.phase(ImportPhase::Transferring(None));
                         if moving {
+                            verify_source()?;
                             organization::move_named_item(&project, &path, false, name.as_deref())
                         } else if path.is_dir() {
                             organization::copy_folder(&project, &path)
@@ -1042,6 +1061,7 @@ impl Grid {
             }
             drop(batch);
             let _ = sender.send(ImportResult {
+                moving,
                 project: project.id,
                 items: results,
                 point,
@@ -1075,6 +1095,7 @@ impl Grid {
             }
         });
         for ImportResult {
+            moving,
             project,
             items,
             point,
@@ -1082,6 +1103,16 @@ impl Grid {
             group_imports,
             ai_error,
         } in ready {
+            let mut sources = Vec::new();
+            let mut transferred = std::collections::HashMap::new();
+            let mut moved = std::collections::HashSet::new();
+            if moving {
+                moved = items.iter()
+                    .filter(|(source, result)| matches!(result, Ok(storage::Imported::Added(_) | storage::Imported::Replaced(_)))
+                        && source.try_exists().is_ok_and(|exists| !exists))
+                    .map(|(source, _)| source.clone()).collect();
+                sources = self.complete_moves(&project, &moved, ctx);
+            }
             if !self
                 .active
                 .as_ref()
@@ -1115,6 +1146,20 @@ impl Grid {
                             changed |= layout.pending_import_groups.insert(path.clone());
                         }
                     }
+                    for (source,result) in &items {
+                        if !moved.contains(source) { continue; }
+                        let Ok(storage::Imported::Added(path) | storage::Imported::Replaced(path)) = result else { continue };
+                        let id = if let Some(card) = layout.cards.iter().find(|c| &c.path==path) { card.id }
+                        else {
+                            let id = layout.next_id;
+                            layout.next_id += 1;
+                            layout.cards.push(Card {id,path:path.clone(),point,present:true,stamp:None,identity:None,search_text:Card::search_key(path)});
+                            id
+                        };
+                        transferred.insert(source.clone(),id);
+                        changed = true;
+                    }
+                    for (root,source) in &sources { edit::transfer_links(&mut layout,root,source,&transferred); }
                     if changed {
                         storage::save(&layout_path, &layout)?;
                     }
@@ -1127,6 +1172,7 @@ impl Grid {
                 continue;
             }
             let mut details = Vec::new();
+            if moving && self.status.starts_with("Moved files but could not update") { details.push(self.status.clone()); }
             let mut highlight = Vec::new();
             let mut group_ids = Vec::new();
             let mut placed_ids = Vec::new();
@@ -1180,6 +1226,7 @@ impl Grid {
                 if position.is_some() {
                     placed_ids.push(id);
                 }
+                if moved.contains(&source) { transferred.insert(source.clone(), id); }
                 if group_imports && added && restored_card.is_none() {
                     group_ids.push(id);
                 }
@@ -1215,6 +1262,10 @@ impl Grid {
                 if !placed_ids.is_empty()
                     && !active.separate_canvas_items(&placed_ids, false, false).is_empty()
                 {
+                    active.mark_edited(ctx);
+                }
+                for (root, layout) in sources {
+                    edit::transfer_links(&mut active.layout, &root, &layout, &transferred);
                     active.mark_edited(ctx);
                 }
                 active.group_imports(ctx, &group_ids);
@@ -1278,6 +1329,7 @@ impl Grid {
                     .invalidate_paths(active.changed_previews.drain());
             }
         }
+        self.poll_clipboard(ctx);
         self.finish_imports(ctx);
         self.promote_active_project();
     }
@@ -1554,7 +1606,7 @@ impl Grid {
         let Some(active) = &mut self.active else {
             return;
         };
-        let mut zoom = active.layout.zoom.unwrap_or(1.0).clamp(0.08, 2.0);
+        let mut zoom = active.layout.zoom.unwrap_or(1.0).clamp(0.00001, 2.0);
         let mut pan = Vec2::from(active.layout.pan);
         let animation = ctx.style().animation_time > 0.0;
         let focus = self
@@ -1622,7 +1674,7 @@ impl Grid {
         let mut fit = false;
         if canvas_shortcuts {
             ctx.input_mut(|i| {
-                if [egui::Modifiers::NONE, egui::Modifiers::SHIFT]
+                if [egui::Modifiers::NONE, egui::Modifiers::SHIFT, egui::Modifiers::CTRL, egui::Modifiers::CTRL | egui::Modifiers::SHIFT]
                     .into_iter()
                     .any(|mods| {
                         keyboard::repeating(i, mods, egui::Key::Plus)
@@ -1630,10 +1682,10 @@ impl Grid {
                     })
                 {
                     scale = 1.25;
-                } else if keyboard::repeating(i, egui::Modifiers::NONE, egui::Key::Minus) {
+                } else if keyboard::repeating(i, egui::Modifiers::NONE, egui::Key::Minus) || keyboard::repeating(i, egui::Modifiers::CTRL, egui::Key::Minus) {
                     scale = 0.8;
                 }
-                fit = keyboard::shortcut(i, egui::Modifiers::NONE, egui::Key::Num0);
+                fit = keyboard::shortcut(i, egui::Modifiers::NONE, egui::Key::Num0) || keyboard::shortcut(i, egui::Modifiers::CTRL, egui::Key::Num0);
             });
         }
         egui::Area::new(egui::Id::new("zoom_controls"))
@@ -1727,11 +1779,11 @@ impl Grid {
         };
         let fit_bounds = bounds.is_positive();
         if fit_bounds {
-            let view = if fit_target.is_some() { working_view } else { rect };
+            let view = working_view;
             let usable = (view.size() - vec2(72.0, 100.0)).max(Vec2::splat(1.0));
             target_zoom = (usable.x / bounds.width())
                 .min(usable.y / bounds.height())
-                .clamp(0.08, 1.0);
+                .clamp(0.00001, 1.0);
             target_pan = view.center() - rect.min - bounds.center().to_vec2() * target_zoom;
         } else if scale != 1.0 {
             let center = rect.center() - rect.min;
@@ -1739,7 +1791,7 @@ impl Grid {
                 .camera
                 .as_ref()
                 .map_or((zoom, pan), |c| (c.to_zoom, c.to_pan));
-            let new_zoom = (base_zoom * scale).clamp(0.08, 2.0);
+            let new_zoom = (base_zoom * scale).clamp(0.00001, 2.0);
             target_pan = center - (center - base_pan) * (new_zoom / base_zoom);
             target_zoom = new_zoom;
         }
@@ -1814,7 +1866,7 @@ impl Grid {
         if let Some(pointer) = pointer.filter(|_| scroll_motion) {
             pan += scroll_pan;
             let anchor = pointer - rect.min;
-            let new_zoom = (zoom * scroll_zoom).clamp(0.08, 2.0);
+            let new_zoom = (zoom * scroll_zoom).clamp(0.00001, 2.0);
             pan = anchor - (anchor - pan) * (new_zoom / zoom);
             zoom = new_zoom;
         }
@@ -2284,6 +2336,7 @@ impl Grid {
             }
         }
         let detailed_thumbnails = visible.len() <= 44 && zoom >= 0.46;
+        let mut overlays = Vec::new();
         for (visible_index, (i, card_rect)) in visible.into_iter().enumerate() {
             let card = &active.layout.cards[i];
             let exporting = export_preview.is_some_and(|(id, _)| id == card.id);
@@ -2309,6 +2362,13 @@ impl Grid {
                 },
             );
             let can_draw_detail = zoom >= 0.46;
+            if !card.present || (!self.cut.is_empty() && self.cut.contains(&active.project.root.join(&card.path))) {
+                overlays.push((card.id, card_rect, card.present));
+            }
+            if card_rect.width() < 28. {
+                painter.rect_filled(card_rect, 1, if card.present { theme.border } else { theme.danger });
+                continue;
+            }
             let footer = Rect::from_min_max(
                 pos2(card_rect.left(), card_rect.bottom() - 35.0 * zoom),
                 card_rect.max,
@@ -2423,7 +2483,7 @@ impl Grid {
                     theme.text,
                     card_rect.width()
                         - 2.0 * padding
-                        - if show_handle { handle.width() } else { 0.0 },
+                        - if !card.present && can_draw_detail { 84.*zoom } else if show_handle { handle.width() } else { 0.0 },
                 );
                 if title.size().y <= card_rect.height() {
                     painter.galley(
@@ -2610,6 +2670,27 @@ impl Grid {
                 Stroke::new(if selected { 1.5_f32 } else { 1.0_f32 }, border),
                 egui::StrokeKind::Inside,
             );
+        }
+        for (id, bounds, cut) in overlays {
+            if cut {
+                painter.rect_filled(bounds, (10. * zoom).min(10.), Color32::from_white_alpha(110));
+            } else if zoom >= 0.46 {
+                let center = if titles_only { bounds.right_center() - vec2(42.*zoom,0.) } else { bounds.center() };
+                let button = Rect::from_center_size(center, vec2(78., 27.) * zoom);
+                let hit = ui.interact(button, ui.id().with(("remove-missing", id)), egui::Sense::click())
+                    .on_hover_text("Remove missing card and its connections");
+                painter.rect_filled(button, 5, if hit.hovered() { theme.pressed } else { theme.panel });
+                painter.text(center, egui::Align2::CENTER_CENTER, "Remove", egui::FontId::proportional(14.*zoom), theme.danger);
+                if hit.clicked() {
+                    let path = active.layout.cards[active.by_id[&id]].path.clone();
+                    if active.project.root.join(&path).try_exists().is_ok_and(|exists| !exists) {
+                        active.layout.remove_matching(|p| p == path);
+                        active.refresh_indexes_after_removal(ctx);
+                        active.mark_edited(ctx);
+                    }
+                    active.restart_scan(ctx);
+                }
+            }
         }
         for job in self.imports.iter().filter(|job| job.project == active.project.id) {
             job.paint(&painter, origin, zoom, active);
@@ -2985,7 +3066,7 @@ impl eframe::App for Grid {
             .inner;
 
         self.details(ctx, content);
-        self.notifications(ctx, content);
+
         self.hidden_items_dialog(ctx);
         self.dialogs(ctx);
         self.conflict_dialog(ctx);
@@ -3002,6 +3083,7 @@ impl eframe::App for Grid {
         keyboard::paint_focus(ctx, self.theme);
         self.thumbnails.submit();
         self.surfaces.finish(ctx);
+        self.notifications(ctx, ctx.viewport_rect());
         chrome::window_frame(ctx, self.theme, frame, caption);
         if let Some(start) = self.startup.take() {
             chrome::configure_window(frame, ctx.pixels_per_point());
@@ -3535,7 +3617,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         sender
             .send(ImportResult {
-                project,
+                moving: false, project,
                 items: vec![(
                     root.join("notes.txt"),
                     Ok(storage::Imported::Existing("notes.txt".into())),

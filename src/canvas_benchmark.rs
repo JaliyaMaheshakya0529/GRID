@@ -21,6 +21,7 @@ fn canvas_pan_and_zoom_baseline() -> io::Result<()> {
             grid.settings.canvas_titles_only = titles_only;
             let cards = (1..=count)
                 .map(|id| Card {
+                    identity: None,
                     id,
                     path: PathBuf::from(format!("file-{id}.txt")),
                     point: [
