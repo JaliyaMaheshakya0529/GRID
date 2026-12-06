@@ -8,6 +8,8 @@ pub struct WireGesture {
 #[derive(Default)]
 pub struct Cutter {
     last: Option<Pos2>,
+    start: Pos2,
+    moved: bool,
     strokes: Vec<[Pos2; 2]>,
 }
 
@@ -29,30 +31,33 @@ impl Cutter {
             match *event {
                 Event::PointerButton {
                     pos,
-                    button: PointerButton::Primary,
+                    button: PointerButton::Secondary,
                     pressed: true,
                     modifiers,
                 } if modifiers.matches_exact(egui::Modifiers::CTRL) && allowed(pos) => {
                     self.last = Some(pos);
+                    self.start = pos;
+                    self.moved = false;
                     self.strokes.clear();
                     used = true;
                 }
                 Event::PointerMoved(pos)
                 | Event::PointerButton {
                     pos,
-                    button: PointerButton::Primary,
+                    button: PointerButton::Secondary,
                     pressed: false,
                     ..
                 } => {
                     if let Some(last) = self.last {
                         if last != pos && allowed(last) && allowed(pos) {
                             self.strokes.push([last, pos]);
+                            self.moved |= pos.distance(self.start) >= 4.0;
                         }
                         if matches!(event, Event::PointerMoved(_)) {
                             self.last = Some(pos);
                         } else {
                             self.last = None;
-                            commit = allowed(pos);
+                            commit = self.moved && allowed(pos);
                             if !commit {
                                 self.strokes.clear();
                             }
@@ -75,8 +80,10 @@ impl Cutter {
         }
         let strokes = if commit {
             std::mem::take(&mut self.strokes)
-        } else {
+        } else if self.moved {
             self.strokes.clone()
+        } else {
+            Vec::new()
         };
         Cut {
             active: used,
@@ -147,7 +154,7 @@ impl WireGesture {
             match *event {
                 Event::PointerButton {
                     pos,
-                    button: PointerButton::Primary,
+                    button: PointerButton::Secondary,
                     pressed: true,
                     modifiers,
                 } if modifiers.matches_exact(egui::Modifiers::SHIFT) && on_canvas(pos) => {
@@ -174,7 +181,7 @@ impl WireGesture {
                 }
                 Event::PointerButton {
                     pos,
-                    button: PointerButton::Primary,
+                    button: PointerButton::Secondary,
                     pressed: false,
                     ..
                 } => {
@@ -193,7 +200,10 @@ impl WireGesture {
                     key: egui::Key::Escape,
                     pressed: true,
                     ..
-                } => self.cancel(),
+                } => {
+                    self.cancel();
+                    connection = None;
+                }
                 _ => {}
             }
         }
@@ -267,7 +277,7 @@ mod tests {
     fn button(pos: Pos2, pressed: bool, shift: bool) -> Event {
         Event::PointerButton {
             pos,
-            button: PointerButton::Primary,
+            button: PointerButton::Secondary,
             pressed,
             modifiers: Modifiers {
                 shift,
@@ -315,7 +325,7 @@ mod tests {
         let events = [
             Event::PointerButton {
                 pos: start,
-                button: PointerButton::Primary,
+                button: PointerButton::Secondary,
                 pressed: true,
                 modifiers: Modifiers::CTRL,
             },
@@ -346,7 +356,7 @@ mod tests {
             &[
                 Event::PointerButton {
                     pos: start,
-                    button: PointerButton::Primary,
+                    button: PointerButton::Secondary,
                     pressed: true,
                     modifiers: Modifiers::CTRL | Modifiers::COMMAND,
                 },

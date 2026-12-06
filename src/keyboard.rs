@@ -154,9 +154,13 @@ fn keyboard_reaches_offscreen_files_and_actions() {
     assert!(grid.quick_preview.is_none());
     press(&mut grid, Key::Enter, Modifiers::CTRL);
     assert_eq!(grid.active.as_ref().unwrap().selection.len(), 2);
-    press(&mut grid, Key::F2, Modifiers::NONE);
+    press(&mut grid, Key::Enter, Modifiers::ALT);
     assert!(ctx.memory(|m| m.focused()).is_some());
     assert!(grid.focused_file.is_none());
+    press(&mut grid, Key::F2, Modifiers::NONE);
+    assert!(grid.editing_name(second));
+    press(&mut grid, Key::Escape, Modifiers::NONE);
+    assert!(!grid.editing_name(second));
     press(&mut grid, Key::F10, Modifiers::NONE);
     press(&mut grid, Key::Enter, Modifiers::NONE);
     assert!(egui::Popup::is_any_open(&ctx));
@@ -234,8 +238,8 @@ impl Grid {
                         return !repeat
                             && (modifiers.matches_exact(Modifiers::NONE)
                                 || (*key == Key::Enter
-                                    && self.focused_file.is_some()
-                                    && modifiers.matches_exact(Modifiers::CTRL)));
+                                    && (modifiers.matches_exact(Modifiers::ALT)
+                                        || self.focused_file.is_some() && modifiers.matches_exact(Modifiers::CTRL))));
                     }
                     true
                 })
@@ -243,6 +247,32 @@ impl Grid {
         }
         if !self.keyboard_available(ctx) {
             return;
+        }
+        if let Some(active) = &mut self.active {
+            if active.move_start.is_some() && ctx.input_mut(|i| shortcut(i, Modifiers::NONE, Key::Escape)) {
+                active.cancel_move(ctx);
+                return;
+            }
+            let selected = active.selected;
+            let details = !active.inspector.hidden;
+            if let Some(id) = selected.filter(|id| details && self.editing_name(*id))
+                && ctx.input_mut(|i| shortcut(i, Modifiers::NONE, Key::Escape))
+            {
+                self.cancel_rename(id);
+                return;
+            }
+            if super::edit::focused_editor(ctx).is_none()
+                && let Some(id) = self.focused_file.or(selected)
+            {
+                if ctx.input_mut(|i| shortcut(i, Modifiers::NONE, Key::F2)) {
+                    self.ai_rename(id, ctx);
+                    return;
+                }
+                if ctx.input_mut(|i| shortcut(i, Modifiers::ALT, Key::Enter)) {
+                    self.show_details(id, ctx);
+                    return;
+                }
+            }
         }
         if ctx.input_mut(|i| shortcut(i, Modifiers::CTRL, Key::Comma)) {
             self.open_preferences(ctx);
@@ -263,11 +293,6 @@ impl Grid {
             && let Some(active) = &mut self.active
             && active.by_id.contains_key(&id)
         {
-            if ctx.input_mut(|i| shortcut(i, Modifiers::NONE, Key::F2)) {
-                active.select(id, false);
-                active.inspector.open();
-                ctx.data_mut(|d| d.insert_temp(egui::Id::new("focus-details"), id));
-            }
             if ctx.input_mut(|i| shortcut(i, Modifiers::CTRL, Key::L))
                 && let Some(from) = active.selected.filter(|&from| from != id)
             {

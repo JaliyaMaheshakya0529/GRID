@@ -331,7 +331,7 @@ impl Grid {
                     .config(egui::containers::menu::MenuConfig::new().style(design::menu_style))
                     .ui(&mut navigation, |ui| {
                         ui.set_min_height(34.0);
-                        let file = ui.menu_button("Files", |ui| self.file_menu(ui));
+                        let file = ui.menu_button("File", |ui| self.file_menu(ui));
                         if self.keyboard_available(ctx)
                             && ctx.input_mut(|i| {
                                 crate::keyboard::shortcut(i, egui::Modifiers::NONE, egui::Key::F10)
@@ -365,8 +365,12 @@ impl Grid {
                             ui.label("Add to box selection   Ctrl+Shift+left-drag");
                             ui.label("Pan   Two-finger scroll or middle-drag");
                             ui.label("Zoom   Pinch or Ctrl+scroll");
-                            ui.label("Connect files   Shift+left-drag");
-                            ui.label("Cut connections   Ctrl+left-drag");
+                            ui.label("Rename   F2");
+                            ui.label("Details   Alt+Enter");
+                            ui.label("Join or leave a group   Left-drag a card across its frame");
+                            ui.label("Move a group   Left-drag its header");
+                            ui.label("Connect files   Shift+right-drag");
+                            ui.label("Cut connections   Ctrl+right-drag");
                             ui.label("Item actions   Right-click");
                         });
                         let caption = Rect::from_min_max(
@@ -393,16 +397,34 @@ impl Grid {
                             {
                                 let title = Rect::from_center_size(
                                     center,
-                                    vec2((2.0 * half_width).min(220.0), caption.height()),
+                                    vec2((2.0 * half_width).min(340.0), caption.height()),
                                 );
                                 let mut label = active.project.name().to_string();
-                                if let Some((name, progress)) = self.background_rename() {
+                                if let Some((name, progress)) = self.background_import(&active.project.id)
+                                    .or_else(|| self.background_rename().map(|(name, value)| (name, Some(value))))
+                                {
                                     label = name;
+                                    drag.on_hover_text(&label);
                                     let mut bar = title;
                                     bar.min.y = bar.max.y - 3.;
                                     ui.painter().rect_filled(bar, 2, theme.border);
-                                    bar.max.x = bar.min.x + bar.width() * progress;
-                                    ui.painter().rect_filled(bar, 2, theme.accent);
+                                    let width = bar.width();
+                                    if let Some(fraction) = progress {
+                                        bar.max.x = bar.min.x + width * fraction.clamp(0., 1.);
+                                    } else {
+                                        let phase = if ctx.style().animation_time > 0. {
+                                            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                                            let time = ctx.input(|input| input.time);
+                                            1. - ((time % 2.) - 1.).abs() as f32
+                                        } else {
+                                            0.5
+                                        };
+                                        bar.min.x += width * 0.75 * phase;
+                                        bar.max.x = bar.min.x + width * 0.25;
+                                    }
+                                    if bar.is_positive() {
+                                        ui.painter().rect_filled(bar, 2, theme.accent);
+                                    }
                                 }
                                 let galley = design::fit_line(
                                     ui.painter(),
@@ -450,7 +472,7 @@ impl Grid {
             self.show_import_history();
         }
         if self.active.is_some() {
-            if ui.button("Rearrange items").clicked() {
+            if ui.button("Rearrange files on disk").clicked() {
                 ui.close();
                 self.review_organization(false);
             }
@@ -469,6 +491,13 @@ impl Grid {
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {
+        if let Some(active) = &mut self.active {
+            let mut details = !active.inspector.hidden;
+            if ui.checkbox(&mut details, "Details").changed() {
+                active.inspector.hidden = !details;
+                ui.close();
+            }
+        }
         if ui.checkbox(&mut self.sidebar, "Sidebar").changed() {
             ui.close();
         }

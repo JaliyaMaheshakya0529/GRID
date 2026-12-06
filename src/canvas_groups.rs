@@ -7,48 +7,108 @@ pub(super) struct GroupBounds {
     pub header: Rect,
 }
 
-impl Active {
-    // Reserve the largest header footprint across zoom levels, even when collapsed.
-    // Place unchanged groups first so a drop doesn't displace its neighbours.
-    pub(super) fn separate_groups(
-        &mut self,
-        pack: &[u64],
-        repair: bool,
-    ) -> Vec<(u64, [f32; 2], [f32; 2])> {
-        let mut pack: HashSet<_> = pack.iter().copied().collect();
-        if repair {
-            let frames = self.group_bounds(1., |c| {
-                Rect::from_min_size(c.point.into(), super::CARD_SIZE)
-            });
-            for (i, g) in self.layout.folders.iter().enumerate() {
-                if g.import_category.is_some()
-                    && frames
-                        .iter()
-                        .enumerate()
-                        .any(|(j, f)| i != j && f.frame.intersects(frames[i].frame))
+const GROUP_PADDING: f32 = 20.;
+const MAX_HEADER_HEIGHT: f32 = 80.;
+const CANVAS_GAP: f32 = 16.;
+
+struct Placement {
+    cards: Vec<(usize, egui::Pos2)>,
+    bounds: Rect,
+    moved: bool,
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.min.x < b.max.x + CANVAS_GAP
+        && b.min.x < a.max.x + CANVAS_GAP
+        && a.min.y < b.max.y + CANVAS_GAP
+        && b.min.y < a.max.y + CANVAS_GAP
+}
+
+fn clearance(moving: &[Rect], occupied: &[Rect]) -> Vec2 {
+    if !moving
+        .iter()
+        .any(|&a| occupied.iter().any(|&b| overlaps(a, b)))
+    {
+        return Vec2::ZERO;
+    }
+    // Each obstacle blocks an interval on an axis. Merge those intervals and
+    // take the closest edge of the blocked region containing the drop point.
+    let offset = |horizontal| {
+        let axes = |r: Rect| {
+            if horizontal {
+                (r.left(), r.right(), r.top(), r.bottom())
+            } else {
+                (r.top(), r.bottom(), r.left(), r.right())
+            }
+        };
+        let mut blocked = Vec::new();
+        for &rect in moving {
+            let (start, end, cross_start, cross_end) = axes(rect);
+            for &other in occupied {
+                let (other_start, other_end, other_cross_start, other_cross_end) = axes(other);
+                if cross_start < other_cross_end + CANVAS_GAP
+                    && other_cross_start < cross_end + CANVAS_GAP
                 {
-                    pack.extend(g.members.iter().copied());
+                    // Leave a fraction of a point to absorb rounding after translation.
+                    let padding = CANVAS_GAP + 0.25;
+                    blocked.push((other_start - end - padding, other_end - start + padding));
                 }
             }
         }
-        let mut occupied: Vec<Rect> = Vec::new();
-        let mut moves = Vec::new();
-        let mut groups: Vec<_> = self.layout.folders.iter().collect();
-        groups.sort_by_key(|g| {
-            g.members.iter().any(|id| {
-                pack.contains(id)
-                    || self
+        blocked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut region = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (start, end) in blocked {
+            if start >= region.1 {
+                if region.0 < 0. && region.1 > 0. {
+                    break;
+                }
+                region = (start, end);
+            } else {
+                region.1 = region.1.max(end);
+            }
+        }
+        if -region.0 < region.1 {
+            region.0
+        } else {
+            region.1
+        }
+    };
+    let dx = offset(true);
+    let dy = offset(false);
+    if dx.abs() <= dy.abs() {
+        vec2(dx, 0.)
+    } else {
+        vec2(0., dy)
+    }
+}
+
+impl Active {
+    pub(super) fn separate_canvas_items(
+        &mut self,
+        affected: &[u64],
+        pack_imports: bool,
+        repair: bool,
+    ) -> Vec<(u64, [f32; 2], [f32; 2])> {
+        let affected: HashSet<_> = affected.iter().copied().collect();
+        let dragging = affected.is_empty() && !repair && self.move_start.is_some();
+        let moved = |card: &Card| {
+            affected.contains(&card.id)
+                || dragging
+                    && self
+                        .card_drag
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&card.id))
+                || dragging
+                    && self
                         .move_start
                         .as_ref()
-                        .and_then(|m| m.get(id))
-                        .is_some_and(|old| {
-                            self.by_id
-                                .get(id)
-                                .is_some_and(|i| self.layout.cards[*i].point != *old)
-                        })
-            })
-        });
-        for group in groups {
+                        .and_then(|start| start.get(&card.id))
+                        .is_some_and(|old| *old != card.point)
+        };
+        let card_bounds = |point| Rect::from_min_size(point, super::CARD_SIZE);
+        let mut grouped = HashSet::new();
+        let mut placements = Vec::new();
+        for group in &self.layout.folders {
             let mut indices: Vec<_> = group
                 .members
                 .iter()
@@ -58,63 +118,204 @@ impl Active {
             if indices.is_empty() {
                 continue;
             }
-            let mut points: Vec<_> = indices
+            grouped.extend(indices.iter().copied());
+            let group_moved = indices
                 .iter()
-                .map(|i| egui::Pos2::from(self.layout.cards[*i].point))
+                .any(|&index| moved(&self.layout.cards[index]));
+            let mut cards: Vec<_> = indices
+                .iter()
+                .map(|&index| (index, self.layout.cards[index].point.into()))
                 .collect();
-            let bounds = |pts: &[egui::Pos2]| {
-                let mut rect = pts
-                    .iter()
-                    .fold(Rect::NOTHING, |r, p| {
-                        r.union(Rect::from_min_size(*p, super::CARD_SIZE))
-                    })
-                    .expand(20.);
-                rect.min.y -= 80.;
-                rect
-            };
-            let free = |r: Rect| !occupied.iter().any(|o| o.expand(24.).intersects(r));
-            let mut frame = bounds(&points);
             if group.import_category.is_some()
-                && (group.members.iter().any(|id| pack.contains(id)) || (repair && !free(frame)))
+                && ((pack_imports && group.members.iter().any(|id| affected.contains(id)))
+                    || (repair
+                        && cards.iter().enumerate().any(|(i, &(_, point))| {
+                            cards[..i].iter().any(|&(_, earlier)| {
+                                card_bounds(point).intersects(card_bounds(earlier))
+                            })
+                        })))
             {
-                let anchor = points[0];
-                let cols = (points.len() as f32).sqrt().ceil().clamp(1., 4.) as usize;
-                for (n, p) in points.iter_mut().enumerate() {
+                let anchor = cards[0].1;
+                let cols = (cards.len() as f32).sqrt().ceil().clamp(1., 4.) as usize;
+                for (n, (_, p)) in cards.iter_mut().enumerate() {
                     *p = anchor
                         + vec2(
-                            (n % cols) as f32 * (super::CARD_SIZE.x + 24.),
-                            (n / cols) as f32 * (super::CARD_SIZE.y + 24.),
+                            (n % cols) as f32 * super::CELL.x,
+                            (n / cols) as f32 * super::CELL.y,
                         );
                 }
-                frame = bounds(&points);
+            } else if repair {
+                let mut stationary = Vec::new();
+                for (_, point) in &mut cards {
+                    let bounds = card_bounds(*point);
+                    let delta = clearance(&[bounds], &stationary);
+                    *point += delta;
+                    stationary.push(bounds.translate(delta));
+                }
+            } else if dragging && group_moved {
+                let mut stationary = Vec::new();
+                let mut moving = Vec::new();
+                for (index, &(card_index, point)) in cards.iter().enumerate() {
+                    if moved(&self.layout.cards[card_index]) {
+                        moving.push((index, card_bounds(point)));
+                    } else {
+                        stationary.push(card_bounds(point));
+                    }
+                }
+                if !stationary.is_empty() {
+                    let bounds: Vec<_> = moving.iter().map(|&(_, bounds)| bounds).collect();
+                    let delta = clearance(&bounds, &stationary);
+                    for (index, _) in moving {
+                        cards[index].1 += delta;
+                    }
+                }
             }
-            let mut delta = Vec2::ZERO;
-            if !free(frame) {
-                delta = occupied
-                    .iter()
-                    .flat_map(|o| {
-                        [
-                            vec2(o.right() + 32. - frame.left(), 0.),
-                            vec2(o.left() - 32. - frame.right(), 0.),
-                            vec2(0., o.bottom() + 32. - frame.top()),
-                            vec2(0., o.top() - 32. - frame.bottom()),
-                        ]
-                    })
-                    .filter(|d| free(frame.translate(*d)))
-                    .min_by(|a, b| a.length_sq().total_cmp(&b.length_sq()))
-                    .unwrap_or_default();
+            // Reserve expanded bounds and the largest zoom-dependent header.
+            let mut bounds = cards
+                .iter()
+                .fold(Rect::NOTHING, |rect, &(_, point)| {
+                    rect.union(card_bounds(point))
+                })
+                .expand(GROUP_PADDING);
+            bounds.min.y -= MAX_HEADER_HEIGHT;
+            placements.push(Placement {
+                cards,
+                bounds,
+                moved: group_moved,
+            });
+        }
+        for (index, card) in self.layout.cards.iter().enumerate() {
+            if !grouped.contains(&index) {
+                placements.push(Placement {
+                    cards: vec![(index, card.point.into())],
+                    bounds: card_bounds(card.point.into()),
+                    moved: moved(card),
+                });
             }
-            occupied.push(frame.translate(delta));
-            for (i, p) in indices.into_iter().zip(points) {
-                let card = &mut self.layout.cards[i];
-                let next = (p + delta).into();
+        }
+
+        let mut occupied = Vec::with_capacity(placements.len());
+        let mut moves = Vec::new();
+        let mut place = |placement: Placement, delta: Vec2| {
+            for (index, point) in placement.cards {
+                let card = &mut self.layout.cards[index];
+                let next = (point + delta).into();
                 if card.point != next {
                     moves.push((card.id, card.point, next));
                     card.point = next;
                 }
             }
+        };
+        let mut pending = Vec::new();
+        for placement in placements {
+            if placement.moved && !repair {
+                pending.push(placement);
+            } else {
+                let delta = if repair {
+                    clearance(&[placement.bounds], &occupied)
+                } else {
+                    Vec2::ZERO
+                };
+                occupied.push(placement.bounds.translate(delta));
+                place(placement, delta);
+            }
+        }
+        let bounds: Vec<_> = pending.iter().map(|item| item.bounds).collect();
+        // Keep a drag selection together if its members still fit together.
+        if dragging
+            && !bounds
+                .iter()
+                .enumerate()
+                .any(|(i, &rect)| bounds[..i].iter().any(|&other| overlaps(rect, other)))
+        {
+            let delta = clearance(&bounds, &occupied);
+            for placement in pending {
+                place(placement, delta);
+            }
+        } else {
+            for placement in pending {
+                let delta = clearance(&[placement.bounds], &occupied);
+                occupied.push(placement.bounds.translate(delta));
+                place(placement, delta);
+            }
         }
         moves
+    }
+
+    pub(super) fn cancel_move(&mut self, ctx: &egui::Context) {
+        if let Some(start) = self.move_start.take() {
+            for card in &mut self.layout.cards {
+                if let Some(point) = start.get(&card.id) {
+                    card.point = *point;
+                }
+            }
+            self.card_drag = None;
+            ctx.stop_dragging();
+            self.mark_dirty(ctx);
+        }
+    }
+
+    pub(super) fn transfer_cards(
+        &mut self,
+        ids: &HashSet<u64>,
+        destination: Option<usize>,
+        ctx: &egui::Context,
+    ) {
+        let before = self.layout.folders.clone();
+        let changed = ids
+            .iter()
+            .any(|id| before.iter().position(|group| group.members.contains(id)) != destination);
+        if !changed {
+            self.finish_move();
+            return;
+        }
+        let from_menu = self.move_start.is_none();
+        self.start_move();
+        // Menu transfers have no drop point. Start below the destination's last row.
+        if from_menu && let Some(index) = destination {
+            let bounds = |members: &HashSet<u64>| {
+                members
+                    .iter()
+                    .filter_map(|id| self.by_id.get(id))
+                    .map(|&i| {
+                        Rect::from_min_size(self.layout.cards[i].point.into(), super::CARD_SIZE)
+                    })
+                    .fold(Rect::NOTHING, Rect::union)
+            };
+            let target = bounds(&before[index].members);
+            let delta = target.left_bottom() + vec2(0., CANVAS_GAP) - bounds(ids).min;
+            for id in ids {
+                let card = &mut self.layout.cards[self.by_id[id]];
+                card.point = (Vec2::from(card.point) + delta).into();
+            }
+        }
+        for (index, group) in self.layout.folders.iter_mut().enumerate() {
+            if Some(index) == destination {
+                group.members.extend(ids);
+                group.expanded = true;
+            } else {
+                group.members.retain(|id| !ids.contains(id));
+            }
+        }
+        self.layout
+            .folders
+            .retain(|group| !group.members.is_empty());
+        self.card_drag = Some(ids.clone());
+        self.separate_canvas_items(&[], false, false);
+        self.card_drag = None;
+        let start = self.move_start.take().unwrap();
+        let moves = self
+            .layout
+            .cards
+            .iter()
+            .filter_map(|card| {
+                let old = *start.get(&card.id)?;
+                (old != card.point).then_some((card.id, old, card.point))
+            })
+            .collect();
+        self.history
+            .group_moves(&before, &self.layout.folders, moves);
+        self.mark_edited(ctx);
     }
 
     pub(super) fn move_dragged_group(&mut self, ui: &egui::Ui, zoom: f32) {
@@ -166,13 +367,14 @@ impl Active {
             .map(|n| format!("Group {n}"))
             .find(|name| self.layout.folders.iter().all(|group| group.name != *name))
             .unwrap();
+        let affected: Vec<_> = members.iter().copied().collect();
         self.layout.folders.push(super::storage::VirtualFolder {
             import_category: None,
             name,
             expanded: true,
             members,
         });
-        let moves = self.separate_groups(&[], false);
+        let moves = self.separate_canvas_items(&affected, false, false);
         self.history
             .group_moves(&before, &self.layout.folders, moves);
         self.mark_edited(ctx);
@@ -219,7 +421,7 @@ impl Active {
             changed = true;
         }
         if changed {
-            let moves = self.separate_groups(ids, false);
+            let moves = self.separate_canvas_items(ids, true, false);
             self.history
                 .group_moves(&before, &self.layout.folders, moves);
             self.mark_edited(ctx);
@@ -271,8 +473,8 @@ impl Active {
         zoom: f32,
         bounds: impl Fn(&Card) -> Rect,
     ) -> Vec<GroupBounds> {
-        let padding = 20. * zoom;
-        let height = (40. * zoom).max(23.).min(80. * zoom);
+        let padding = GROUP_PADDING * zoom;
+        let height = (40. * zoom).max(23.).min(MAX_HEADER_HEIGHT * zoom);
         self.layout
             .folders
             .iter()
@@ -336,6 +538,7 @@ impl Active {
         zoom: f32,
         theme: Theme,
         reserved_drag: bool,
+        wire_button: bool,
     ) {
         let mut changed = false;
         let mut remove = None;
@@ -375,16 +578,18 @@ impl Active {
             if !reserved_drag && handle.double_clicked() {
                 self.rename_group = Some((index, group.name.clone(), true));
             }
-            design::context_menu(&handle, |ui| {
-                if ui.button("Rename group").clicked() {
-                    self.rename_group = Some((index, group.name.clone(), true));
-                    ui.close();
-                }
-                if ui.button("Ungroup").clicked() {
-                    remove = Some(index);
-                    ui.close();
-                }
-            });
+            if !wire_button {
+                design::context_menu(&handle, |ui| {
+                    if ui.button("Rename group").clicked() {
+                        self.rename_group = Some((index, group.name.clone(), true));
+                        ui.close();
+                    }
+                    if ui.button("Ungroup").clicked() {
+                        remove = Some(index);
+                        ui.close();
+                    }
+                });
+            }
             let tint = if handle.hovered() { 0.22 } else { 0.12 };
             painter.rect(
                 header,
@@ -594,7 +799,7 @@ fn interleaved_imports_and_old_overlaps_stay_apart_at_all_scales() -> std::io::R
             for c in &mut active.layout.cards {
                 c.point = [0., 0.];
             }
-            active.separate_groups(&[], true);
+            active.separate_canvas_items(&[], false, true);
         }
         for z in [0.08, 0.3, 0.55, 1., 2.] {
             let frames = active.group_bounds(z, |c| {
@@ -607,7 +812,93 @@ fn interleaved_imports_and_old_overlaps_stay_apart_at_all_scales() -> std::io::R
                 assert!(frames[..i].iter().all(|o| !o.frame.intersects(f.frame)));
             }
         }
-        assert!(active.separate_groups(&[], true).is_empty());
+        assert!(active.separate_canvas_items(&[], false, true).is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn saved_document_frame_repair_and_drag_preserve_nearby_placements() -> std::io::Result<()> {
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("files");
+    fs::create_dir(&root)?;
+    for name in ["sheet.xlsx", "letter.docx", "notes.txt"] {
+        fs::write(root.join(name), b"")?;
+    }
+    let ctx = egui::Context::default();
+    let data = tmp.path().join("data");
+    let mut grid = super::Grid::open(data.clone(), &ctx, Instant::now())?;
+    grid.add_project(root, false, &ctx);
+    let active = grid.active.as_mut().unwrap();
+    active.add_file("sheet.xlsx".into(), Some([280., 215.]));
+    active.add_file("letter.docx".into(), Some([120., 195.]));
+    active.add_file("notes.txt".into(), Some([120., -100.]));
+    let sheet = active.layout.cards[0].id;
+    let project = active.project.id.clone();
+    active.layout.folders.push(super::storage::VirtualFolder {
+        name: "Documents".into(),
+        import_category: Some("Documents".into()),
+        expanded: true,
+        members: [sheet].into(),
+    });
+    active.mark_dirty(&ctx);
+    grid.flush()?;
+    drop(grid);
+
+    let mut grid = super::Grid::open(data.clone(), &ctx, Instant::now())?;
+    let active = grid.active.as_mut().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !active.scanned && Instant::now() < deadline {
+        active.update_files(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(active.scanned);
+    let letter = active.by_path[std::path::Path::new("letter.docx")];
+    let sheet = active.by_id[&sheet];
+    let notes = active.by_path[std::path::Path::new("notes.txt")];
+    let repaired = active.layout.cards[letter].point;
+    assert!(repaired[0] < 120.);
+    assert_eq!(active.layout.cards[sheet].point, [280., 215.]);
+    assert_eq!(active.layout.cards[notes].point, [120., -100.]);
+    let check_spacing = |active: &Active| {
+        for zoom in [0.08, 0.3, 0.72, 2.] {
+            for size in [super::CARD_SIZE, vec2(super::CARD_SIZE.x, 38.)] {
+                let bounds = |card: &Card| {
+                    Rect::from_min_size((Vec2::from(card.point) * zoom).to_pos2(), size * zoom)
+                };
+                let frame = active.group_bounds(zoom, bounds)[0].frame;
+                assert!(!frame.intersects(bounds(&active.layout.cards[letter])));
+            }
+        }
+    };
+    check_spacing(active);
+    let id = active.layout.cards[letter].id;
+    active.start_move();
+    active.translate_cards(id, vec2(80., 45.));
+    active.finish_move();
+    let dropped = active.layout.cards[letter].point;
+    assert_ne!(dropped, repaired);
+    assert_eq!(active.layout.cards[sheet].point, [280., 215.]);
+    check_spacing(active);
+
+    grid.apply_history(false, &ctx);
+    assert_eq!(
+        grid.active.as_ref().unwrap().layout.cards[letter].point,
+        repaired
+    );
+    grid.apply_history(true, &ctx);
+    assert_eq!(
+        grid.active.as_ref().unwrap().layout.cards[letter].point,
+        dropped
+    );
+    grid.flush()?;
+    let saved: super::Layout =
+        super::storage::load(&data.join("layouts").join(format!("{project}.json")))?;
+    assert_eq!(saved.cards[letter].point, dropped);
     Ok(())
 }

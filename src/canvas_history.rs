@@ -308,7 +308,10 @@ impl Active {
     }
 
     pub(super) fn finish_move(&mut self) {
-        if self.move_start.is_some() { self.separate_groups(&[], false); }
+        if self.move_start.is_some() {
+            self.separate_canvas_items(&[], false, false);
+        }
+        self.card_drag = None;
         if let Some(start) = self.move_start.take() {
             self.history.push(Action {
                 moves: self

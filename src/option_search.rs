@@ -12,6 +12,11 @@ enum OptionAction {
     ZoomSelection,
     Refresh,
     Rearrange,
+    Rename,
+    Details,
+    Group,
+    RemoveGroup,
+    MoveGroup(usize),
     FindFiles,
     Sidebar,
     Canvas,
@@ -21,7 +26,7 @@ enum OptionAction {
     Preferences,
 }
 
-const OPTIONS: [(OptionAction, &str); 17] = [
+const OPTIONS: [(OptionAction, &str); 21] = [
     (OptionAction::NewProject, "New project"),
     (OptionAction::OpenFolder, "Open existing folder"),
     (OptionAction::Import, "Import files"),
@@ -31,7 +36,11 @@ const OPTIONS: [(OptionAction, &str); 17] = [
     (OptionAction::Redo, "Redo"),
     (OptionAction::ZoomSelection, "Zoom to selection"),
     (OptionAction::Refresh, "Refresh files"),
-    (OptionAction::Rearrange, "Rearrange items"),
+    (OptionAction::Rearrange, "Rearrange files on disk"),
+    (OptionAction::Rename, "Rename · F2"),
+    (OptionAction::Details, "Details · Alt+Enter"),
+    (OptionAction::Group, "Group · Ctrl+G"),
+    (OptionAction::RemoveGroup, "Remove from group"),
     (OptionAction::FindFiles, "Find files"),
     (OptionAction::Sidebar, "Toggle sidebar"),
     (OptionAction::Canvas, "Show canvas"),
@@ -44,6 +53,7 @@ const OPTIONS: [(OptionAction, &str); 17] = [
     ),
 ];
 
+#[derive(Clone)]
 enum SearchResult {
     Option(OptionAction),
     Project(Project),
@@ -100,13 +110,22 @@ impl Grid {
                     self.option_index = 0;
                 }
                 let query = query.to_lowercase();
-                let groups: Vec<_> = self.active.iter().flat_map(|active| {
+                let mut groups: Vec<_> = self.active.iter().flat_map(|active| {
                     active.layout.folders.iter().enumerate().map(|(index, group)| {
                         let first = group.members.iter().filter_map(|id| active.by_id.get(id))
                             .map(|&i| active.layout.cards[i].name()).min().unwrap_or_default();
-                        (index, format!("Jump to group · {} · {} files · {first}", group.name, group.members.len()))
+                        (SearchResult::Group(index), format!("Jump to group · {} · {} files · {first}", group.name, group.members.len()))
                     })
                 }).filter(|(_, label)| storage::matches_search(&label.to_lowercase(), &query)).collect();
+                if let Some(active) = &self.active {
+                    for (index, group) in active.layout.folders.iter().enumerate() {
+                        let label = format!("Move to group · {}", group.name);
+                        if !active.selection.is_subset(&group.members)
+                            && storage::matches_search(&label.to_lowercase(), &query) {
+                            groups.push((SearchResult::Option(OptionAction::MoveGroup(index)), label));
+                        }
+                    }
+                }
                 let count = OPTIONS
                     .iter()
                     .filter(|(a, label)| {
@@ -186,7 +205,7 @@ impl Grid {
                                     response.scroll_to_me(None);
                                 }
                                 if response.clicked() || (enter && index == self.option_index) {
-                                    chosen = Some(SearchResult::Group(*group));
+                                    chosen = Some(group.clone());
                                 }
                                 index += 1;
                                 has_results = true;
@@ -215,6 +234,10 @@ impl Grid {
 
     fn option_enabled(&self, action: OptionAction) -> bool {
         match action {
+            OptionAction::Rename => self.active.as_ref().is_some_and(|a| a.selection.len()==1 && a.selected().is_some_and(|c| c.present)),
+            OptionAction::Details => self.active.as_ref().is_some_and(|a| a.selection.len()==1),
+            OptionAction::Group => self.active.as_ref().is_some_and(|a| !a.selection.is_empty()),
+            OptionAction::RemoveGroup => self.active.as_ref().is_some_and(|a| a.layout.folders.iter().any(|g| !g.members.is_disjoint(&a.selection))),
             OptionAction::Import
             | OptionAction::Rearrange
             | OptionAction::Refresh
@@ -235,6 +258,14 @@ impl Grid {
 
     fn run_option(&mut self, action: OptionAction, ctx: &egui::Context) {
         match action {
+            OptionAction::Rename => self.ai_rename(self.active.as_ref().unwrap().selected.unwrap(), ctx),
+            OptionAction::Details => self.show_details(self.active.as_ref().unwrap().selected.unwrap(), ctx),
+            OptionAction::Group => self.active.as_mut().unwrap().group_selection(ctx, None),
+            OptionAction::RemoveGroup | OptionAction::MoveGroup(_) => {
+                let target = if let OptionAction::MoveGroup(index) = action { Some(index) } else { None };
+                let active = self.active.as_mut().unwrap();
+                active.transfer_cards(&active.selection.clone(), target, ctx);
+            }
             OptionAction::NewProject => self.begin_new_project(),
             OptionAction::OpenFolder => {
                 self.open_project_folder(ctx);

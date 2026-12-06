@@ -23,6 +23,20 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
+    pub(super) fn prepare(&self) -> Arc<Client> {
+        let client = self.client();
+        if !client.preparing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let worker = client.clone();
+            std::thread::spawn(move || {
+                if let Ok(mut server) = worker.server.lock() {
+                    let _ = worker.ensure_started(&mut server);
+                }
+                worker.preparing.store(false, std::sync::atomic::Ordering::Release);
+            });
+        }
+        client
+    }
+
     pub(super) fn client(&self) -> Arc<Client> {
         Arc::clone(&self.client)
     }
@@ -52,6 +66,7 @@ impl Drop for Runtime {
 
 #[derive(Default)]
 pub(super) struct Client {
+    preparing: std::sync::atomic::AtomicBool,
     server: Mutex<Option<Server>>,
     job: Mutex<JobState>,
     #[cfg(test)]
@@ -196,15 +211,8 @@ impl Client {
             .server
             .lock()
             .map_err(|_| io::Error::other("The GRID AI worker was interrupted."))?;
-        if let Some(current) = server.as_mut()
-            && current.child.try_wait()?.is_some()
-        {
-            *server = None;
-        }
         progress(0.20)?;
-        if server.is_none() {
-            *server = Some(self.start()?);
-        }
+        self.ensure_started(&mut server)?;
         let server = server.as_ref().unwrap();
         progress(0.35)?;
         let body = serde_json::to_vec(&json!({
@@ -230,6 +238,16 @@ impl Client {
         })?;
         progress(0.96)?;
         Ok(stream.subject())
+    }
+
+    fn ensure_started(&self, server: &mut Option<Server>) -> io::Result<()> {
+        if let Some(current) = server.as_mut() && current.child.try_wait()?.is_some() {
+            *server = None;
+        }
+        if server.is_none() {
+            *server = Some(self.start()?);
+        }
+        Ok(())
     }
 
     fn start(&self) -> io::Result<Server> {

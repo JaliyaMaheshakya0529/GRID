@@ -1,6 +1,5 @@
 use super::{Active, Grid, design, egui, grid_ai_runtime::Client, preview, storage};
 use base64::{Engine, engine::general_purpose::STANDARD};
-
 use serde_json::json;
 use std::{
     ffi::OsString,
@@ -278,12 +277,16 @@ pub(super) fn import_name(
     client: &Client,
     source: &Path,
     status: &mut Option<String>,
+    mut progress: impl FnMut(f32),
 ) -> Option<OsString> {
     if status.is_some() {
         return None;
     }
     let before = ordinary_stamp(source)?;
-    match suggestion(client, source, &mut |_| Ok(())) {
+    match suggestion(client, source, &mut |fraction| {
+        progress(fraction);
+        Ok(())
+    }) {
         Ok(Some(stem)) if ordinary_stamp(source) == Some(before) => filename(source, &stem, 1).ok(),
         Ok(_) => None,
         Err(error) => {
@@ -409,6 +412,8 @@ impl Grid {
         };
         let project = active.project.id.clone();
         self.select_card(id, false, false);
+        self.active.as_mut().unwrap().inspector.open();
+        self.ai_runtime.prepare();
         self.restore_draft(id);
         if let Some(review) = &mut self.ai_review {
             if review.project == project && review.item.current(self.active.as_ref().unwrap()) {
@@ -505,6 +510,8 @@ impl Grid {
                 }
                 if let Some(error) = &r.error {
                     self.status = format!("Rename failed. {error}");
+                    self.rename_notice = Some((r.project.clone(), r.item.id, self.status.clone()));
+                    r.error = None;
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(40));
             }
@@ -515,6 +522,19 @@ impl Grid {
                 self.ai_review = None;
             }
         }
+    }
+
+    pub(super) fn retry_rename(&mut self, id: u64, ctx: &egui::Context) {
+        self.ai_rename(id, ctx);
+        if let Some(r) = &mut self.ai_review && r.item.id == id && r.pending.is_none() {
+            r.auto_apply = !self.settings.review_ai_names;
+            r.generate(self.ai_runtime.client(), ctx.clone());
+        }
+    }
+
+    pub(super) fn cancel_rename(&mut self, id: u64) {
+        self.restore_draft(id);
+        self.ai_review = None;
     }
 
     pub(super) fn editing_name(&self, id: u64) -> bool {
@@ -539,17 +559,6 @@ impl Grid {
         let mut cancel = false;
         let editor = ui.push_id(("rename-file", review.project.clone(), id), |ui| {
             ui.label(design::heading(theme, "File name", 15.0));
-            ui.small(
-                if review
-                    .pending
-                    .as_ref()
-                    .map_or(!self.settings.review_ai_names, |_| review.auto_apply)
-                {
-                    "AI names apply automatically"
-                } else {
-                    "Review AI names before saving"
-                },
-            );
             let id = crate::edit::prepare_field(ui, review.stem.chars().count());
             let mut field = egui::TextEdit::singleline(&mut review.stem)
                 .id(id)
@@ -557,7 +566,7 @@ impl Grid {
                 .min_size(egui::vec2(0.0, 36.0))
                 .margin(egui::Margin {
                     left: 10,
-                    right: 42,
+                    right: 40,
                     top: 8,
                     bottom: 8,
                 })
@@ -616,14 +625,13 @@ impl Grid {
                 );
             }
             if busy {
-                ui.painter().rect_filled(
-                    egui::Rect::from_center_size(center, egui::vec2(10.0, 10.0)),
-                    3,
-                    color,
-                );
+                ui.painter().rect_filled(egui::Rect::from_center_size(center, egui::Vec2::splat(10.)), 2, color);
             } else {
-                paint_sparkle(ui.painter(), center + egui::vec2(-2.5, 1.0), 8.0, color);
-                paint_sparkle(ui.painter(), center + egui::vec2(6.0, -6.0), 3.3, color);
+                for (p, r) in [(center - egui::vec2(2., 0.), 8.), (center + egui::vec2(6., -6.), 3.)] {
+                    let points = (0..8).map(|i| p + egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4)
+                        * if i % 2 == 0 {r} else {r * 0.32}).collect();
+                    ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
+                }
             }
             let clicked = icon.on_hover_text(hint).clicked();
             if clicked {
@@ -698,28 +706,6 @@ impl Grid {
     }
 }
 
-fn paint_sparkle(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: egui::Color32) {
-    let points: Vec<_> = (0..8)
-        .map(|i| {
-            center
-                + egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4)
-                    * if i % 2 == 0 { radius } else { radius * 0.34 }
-        })
-        .collect();
-    let mut outline = Vec::with_capacity(48);
-    for (i, &corner) in points.iter().enumerate() {
-        let from = corner.lerp(points[(i + 7) % 8], 0.29);
-        let to = corner.lerp(points[(i + 1) % 8], 0.29);
-        for step in 0..=5 {
-            let t = step as f32 / 5.0;
-            outline.push(from.lerp(corner, t).lerp(corner.lerp(to, t), t));
-        }
-    }
-    painter.add(egui::Shape::closed_line(
-        outline,
-        egui::Stroke::new(1.5_f32, color),
-    ));
-}
 
 fn rename_card(
     active: &mut Active,

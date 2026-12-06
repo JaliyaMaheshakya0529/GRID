@@ -340,7 +340,7 @@ impl Grid {
                         "Clear completed and interrupted batches and their replacement copies?",
                     );
                     ui.horizontal(|ui| {
-                        if ui.button("Clear completed history").clicked() {
+                        if ui.add(design::danger(self.theme, "Clear completed history")).clicked() {
                             history.message = match history.clear(batches) {
                                 Ok(()) => "Cleared completed import history.".into(),
                                 Err(error) => format!("Could not clear history: {error}"),

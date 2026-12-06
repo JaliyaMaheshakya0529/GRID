@@ -75,7 +75,7 @@ impl Grid {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Retry").clicked() {
                         Some(true)
-                    } else if ui.button("Discard unsaved changes").clicked() {
+                    } else if ui.add(design::danger(self.theme, "Discard unsaved changes")).clicked() {
                         Some(false)
                     } else {
                         if ui.button("Keep working").clicked() {

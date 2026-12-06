@@ -241,6 +241,11 @@ impl Active {
                     }
                     errors += snapshot.unreadable.len();
                     self.apply_snapshot(snapshot, ctx);
+                    if !self.scanned && full && !disconnected
+                        && !self.separate_canvas_items(&[], false, true).is_empty()
+                    {
+                        self.mark_dirty(ctx);
+                    }
                     self.scanned |= full && !disconnected;
                 }
             }
@@ -277,6 +282,7 @@ impl Active {
     fn apply_snapshot(&mut self, snapshot: storage::Snapshot, ctx: &egui::Context) {
         let mut activity = false;
         let mut saved_layout_changed = false;
+        let mut added = Vec::new();
         let scope = &snapshot.scope;
         let mut changed_previews = Vec::new();
         let baseline_ready = self.scanned;
@@ -354,10 +360,14 @@ impl Active {
                 self.add_file(path, None);
                 if let Some(card) = self.layout.cards.last_mut() {
                     card.stamp = stamp;
+                    added.push(card.id);
                 }
                 activity = true;
                 saved_layout_changed = true;
             }
+        }
+        if self.scanned && !added.is_empty() {
+            self.separate_canvas_items(&added, false, false);
         }
         if reset_previews {
             self.reset_previews = true;

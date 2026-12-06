@@ -14,6 +14,7 @@ mod edit;
 mod grid_ai;
 mod grid_ai_runtime;
 mod import_history;
+mod import_progress;
 mod inspector;
 mod keyboard;
 mod motion;
@@ -29,6 +30,7 @@ mod quick_preview;
 use deletion::{DeleteTarget, Deletion};
 mod storage;
 mod watching;
+mod workspace;
 
 mod text_thumbnail;
 mod theme;
@@ -46,19 +48,21 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
+use import_progress::Phase as ImportPhase;
 use storage::{Card, Layout, Project, Settings, Wire};
 
 const CARD_SIZE: Vec2 = vec2(195.0, 112.0);
 const CELL: Vec2 = vec2(219.0, 136.0);
 const PROJECT_FILE_VERSION: u32 = 2;
 
-type ImportResult = (
-    String,
-    Vec<(PathBuf, std::io::Result<storage::Imported>)>,
-    [f32; 2],
-    bool,
-    Option<String>,
-);
+struct ImportResult {
+    project: String,
+    items: Vec<(PathBuf, std::io::Result<storage::Imported>)>,
+    point: [f32; 2],
+    first_new_id: u64,
+    group_imports: bool,
+    ai_error: Option<String>,
+}
 
 fn main() -> eframe::Result {
     if let Some(argument) = std::env::args_os().nth(1) {
@@ -182,6 +186,7 @@ struct Active {
     middle_pan: bool,
     marquee: Option<(Pos2, bool)>,
     history: canvas_history::History,
+    card_drag: Option<HashSet<u64>>,
     move_start: Option<HashMap<u64, [f32; 2]>>,
 }
 
@@ -234,10 +239,10 @@ impl Active {
             middle_pan: false,
             marquee: None,
             history: Default::default(),
+            card_drag: None,
             move_start: None,
         };
         active.reindex();
-        if !active.separate_groups(&[], true).is_empty() { active.mark_edited(ctx); }
         active.start_watcher(ctx);
         active.start_scan(ctx);
         active
@@ -318,7 +323,6 @@ impl Active {
             card.present = true;
             if let Some(point) = point {
                 card.point = point;
-                self.inspector.open();
                 let id = card.id;
                 self.select(id, false);
             }
@@ -342,7 +346,6 @@ impl Active {
         self.by_path.insert(path, index);
         self.by_id.insert(id, index);
         if point.is_some() {
-            self.inspector.open();
             self.select(id, false);
         }
     }
@@ -433,7 +436,6 @@ impl Active {
             self.layout.wires.push(wire);
             self.mark_edited(ctx);
         }
-        self.inspector.open();
         self.select(from, false);
     }
 }
@@ -549,13 +551,15 @@ struct Grid {
     export_handoff: Option<(PathBuf, u64)>,
     export_release: Option<Pos2>,
     canvas_drag_modifiers: Option<egui::Modifiers>,
+    canvas_wire_button: bool,
     status: String,
+    rename_notice: Option<(String, u64, String)>,
     conflicts: std::sync::Arc<
         std::sync::Mutex<
             std::collections::VecDeque<(PathBuf, PathBuf, mpsc::Sender<organization::Decision>)>,
         >,
     >,
-    imports: Vec<Receiver<ImportResult>>,
+    imports: Vec<import_progress::Job>,
     import_history: import_history::History,
     thumbnails: Thumbnails,
     app_accents: app_accent::AppAccents,
@@ -649,8 +653,10 @@ impl Grid {
             export_handoff: None,
             export_release: None,
             canvas_drag_modifiers: None,
+            canvas_wire_button: false,
             status: String::new(),
             conflicts: Default::default(),
+            rename_notice: None,
             imports: Vec::new(),
             import_history,
             thumbnails,
@@ -726,6 +732,7 @@ impl Grid {
         self.fit_target = None;
         self.wire_gesture.cancel();
         self.canvas_drag_modifiers = None;
+        self.canvas_wire_button = false;
         self.export_drag = None;
         self.export_handoff = None;
         self.file_query.clear();
@@ -827,13 +834,17 @@ impl Grid {
         ctx: &egui::Context,
     ) {
         let Some(active) = &self.active else { return };
-        let project = active.project.clone();
         let moving = std::mem::take(&mut self.move_import);
+        if paths.is_empty() {
+            return;
+        }
+        let project = active.project.clone();
         let visibility = active.layout.visibility.clone();
         let paste_visibility = copy.then(|| visibility.clone());
         let repaint = ctx.clone();
-        let ai = self.settings.auto_rename_imports.then(|| self.ai_runtime.client());
+        let ai = self.settings.auto_rename_imports.then(|| self.ai_runtime.prepare());
         let group_imports = !self.settings.disable_import_groups;
+        let first_new_id = active.layout.next_id;
         let (sender, receiver) = mpsc::channel();
         let known_files: Vec<_> = active.by_path.keys().cloned().collect();
         let conflicts = std::sync::Arc::downgrade(&self.conflicts);
@@ -845,6 +856,8 @@ impl Grid {
                 return;
             }
         };
+        let (job, progress) =
+            import_progress::Job::new(project.id.clone(), count, receiver, ctx.clone());
         std::thread::spawn(move || {
             static TRANSFER: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _guard = TRANSFER.lock().unwrap_or_else(|p| p.into_inner());
@@ -852,7 +865,9 @@ impl Grid {
             let mut ai_error = None;
             let results = paths
                 .into_iter()
-                .map(|path| {
+                .enumerate()
+                .map(|(index, path)| {
+                    progress.start(index, &path);
                     if journal_failed {
                         return (path, Err(std::io::Error::other("Import stopped because its history could not be saved.")));
                     }
@@ -860,6 +875,19 @@ impl Grid {
                         journal_failed = true;
                         return (path, Err(error));
                     }
+                    let name_for_import = |status: &mut Option<String>| {
+                        ai.as_ref().and_then(|client| {
+                            let mut shown = 0.;
+                            grid_ai::import_name(client, &path, status, |fraction| {
+                                if fraction > shown {
+                                    shown = fraction;
+                                    progress.phase(ImportPhase::Naming(fraction));
+                                }
+                            })
+                        })
+                    };
+                    let copy_progress =
+                        |fraction| progress.phase(ImportPhase::Transferring(Some(fraction)));
                     let result = (|| -> std::io::Result<storage::Imported> {
                         if path.is_file() {
                             let root = project.root.canonicalize()?;
@@ -911,6 +939,7 @@ impl Grid {
                                 let existing_stamp = read_stamp(&dest);
                                 let (tx, rx) = mpsc::channel();
                                 let queue = conflicts.upgrade().ok_or_else(||std::io::Error::other("Workspace closed"))?;
+                                progress.phase(ImportPhase::Conflict);
                                 queue.lock().unwrap().push_back((src.clone(), dest.clone(), tx));
                                 drop(queue);
                                 repaint.request_repaint();
@@ -924,6 +953,7 @@ impl Grid {
                                     }
                                     organization::Decision::Replace => {
                                         if dest == src { return Ok(storage::Imported::Ignored); }
+                                        progress.phase(ImportPhase::Transferring(None));
                                         if incoming_stamp.is_none() || existing_stamp.is_none()
                                             || incoming_stamp != read_stamp(&src) || existing_stamp != read_stamp(&dest)
                                             || path.canonicalize()? != src {
@@ -933,37 +963,32 @@ impl Grid {
                                         if incoming_stamp != read_stamp(&src) || existing_stamp != read_stamp(&dest) {
                                             return Err(std::io::Error::other("A file changed while preparing the replacement."));
                                         }
-                                        organization::replace_file(&root, &path, &dest, moving)?;
+                                        organization::replace_file(&root, &path, &dest, moving, copy_progress)?;
                                         return Ok(storage::Imported::Replaced(rel));
                                     }
                                     organization::Decision::Both
                                         if relative.is_some() || !moving =>
                                     {
-                                        return if let Some(name) = ai.as_ref().and_then(|client| {
-                                            grid_ai::import_name(client, &path, &mut ai_error)
-                                        }) {
-                                            storage::import_file(&project, &path, Some(&Default::default()), Some(&name))
-                                        } else {
-                                            storage::copy_into_project(&project, &path, &Default::default())
-                                        };
+                                        let name = name_for_import(&mut ai_error);
+                                        progress.phase(ImportPhase::Transferring(None));
+                                        return storage::import_file(
+                                            &project, &path, Some(&Default::default()), name.as_deref(), copy_progress,
+                                        );
                                     }
                                     organization::Decision::Both => {}
                                 }
                             }
                         }
-                        let name = ai.as_ref().and_then(|client| {
-                            grid_ai::import_name(client, &path, &mut ai_error)
-                        });
+                        let name = name_for_import(&mut ai_error);
+                        progress.phase(ImportPhase::Transferring(None));
                         if moving {
                             organization::move_named_item(&project, &path, false, name.as_deref())
                         } else if path.is_dir() {
                             organization::copy_folder(&project, &path)
-                        } else if let Some(name) = name.as_deref() {
-                            storage::import_file(&project, &path, paste_visibility.as_ref(), Some(name))
-                        } else if let Some(visibility) = &paste_visibility {
-                            storage::copy_into_project(&project, &path, visibility)
                         } else {
-                            storage::import(&project, &path)
+                            storage::import_file(
+                                &project, &path, paste_visibility.as_ref(), name.as_deref(), copy_progress,
+                            )
                         }
                     })();
                     if let Err(error) = batch.finish_item(&result) {
@@ -976,18 +1001,25 @@ impl Grid {
                             "Import outcome: {outcome}. Could not update import history: {error}"
                         ))));
                     }
-                    repaint.request_repaint();
                     (path, result)
                 })
                 .collect();
+            progress.phase(ImportPhase::Finishing);
             if !journal_failed && let Err(error) = batch.finish() {
                 eprintln!("Could not finish import history: {error}");
             }
             drop(batch);
-            let _ = sender.send((project.id, results, point, group_imports, ai_error));
+            let _ = sender.send(ImportResult {
+                project: project.id,
+                items: results,
+                point,
+                first_new_id,
+                group_imports,
+                ai_error,
+            });
             repaint.request_repaint();
         });
-        self.imports.push(receiver);
+        self.imports.push(job);
         self.status = if self.settings.auto_rename_imports {
             format!("Importing {count} file(s) with local AI renaming")
         } else {
@@ -997,15 +1029,27 @@ impl Grid {
 
     fn finish_imports(&mut self, ctx: &egui::Context) {
         let mut ready = Vec::new();
-        self.imports.retain(|receiver| match receiver.try_recv() {
+        let active_project = self.active.as_ref().map(|active| active.project.id.as_str());
+        let mut interrupted = false;
+        self.imports.retain(|job| match job.result.try_recv() {
             Ok(result) => {
                 ready.push(result);
                 false
             }
             Err(mpsc::TryRecvError::Empty) => true,
-            Err(mpsc::TryRecvError::Disconnected) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                interrupted |= Some(job.project.as_str()) == active_project;
+                false
+            }
         });
-        for (project, results, point, group_imports, ai_error) in ready {
+        for ImportResult {
+            project,
+            items,
+            point,
+            first_new_id,
+            group_imports,
+            ai_error,
+        } in ready {
             if !self
                 .active
                 .as_ref()
@@ -1015,7 +1059,7 @@ impl Grid {
                 let restored = (|| -> std::io::Result<()> {
                     let mut layout: Layout = storage::load(&layout_path)?;
                     let mut changed = false;
-                    for (_, result) in &results {
+                    for (_, result) in &items {
                         if let Ok(
                             storage::Imported::Added(path)
                             | storage::Imported::Existing(path)
@@ -1042,7 +1086,8 @@ impl Grid {
             let mut details = Vec::new();
             let mut highlight = Vec::new();
             let mut group_ids = Vec::new();
-            for (i, (source, result)) in results.into_iter().enumerate() {
+            let mut placed_ids = Vec::new();
+            for (i, (source, result)) in items.into_iter().enumerate() {
                 let (path, added, replaced) = match result {
                     Ok(storage::Imported::Existing(path)) => (path, false, false),
                     Ok(storage::Imported::Added(path)) => (path, true, false),
@@ -1078,12 +1123,18 @@ impl Grid {
                 let unhidden = active.layout.visibility.restore_file(&path);
                 let indexed = active.by_path.get(&path).copied();
                 let was_missing = indexed.is_some_and(|index| !active.layout.cards[index].present);
-                let position = (indexed.is_none() && (added || unhidden)).then_some([
+                // The file watcher can discover a new import before its batch finishes.
+                let newly_indexed =
+                    indexed.is_none_or(|index| active.layout.cards[index].id >= first_new_id);
+                let position = ((added && newly_indexed) || (unhidden && indexed.is_none())).then_some([
                     point[0] + (i % 4) as f32 * CELL.x,
                     point[1] + (i / 4) as f32 * CELL.y,
                 ]);
                 active.add_file(path.clone(), position);
                 let id = active.layout.cards[active.by_path[&path]].id;
+                if position.is_some() {
+                    placed_ids.push(id);
+                }
                 if group_imports && added {
                     group_ids.push(id);
                 }
@@ -1112,6 +1163,11 @@ impl Grid {
                 details.push(format!("{message} {}", path.display()));
             }
             if let Some(active) = &mut self.active {
+                if !placed_ids.is_empty()
+                    && !active.separate_canvas_items(&placed_ids, false, false).is_empty()
+                {
+                    active.mark_edited(ctx);
+                }
                 active.group_imports(ctx, &group_ids);
             }
             if let Some(&first) = highlight.first() {
@@ -1130,6 +1186,11 @@ impl Grid {
             }
             self.status = details.join("  •  ");
         }
+        if interrupted {
+            self.status =
+                "Import stopped before reporting its result. Check Import History for details."
+                    .into();
+        }
     }
 
     fn open_project_folder(&mut self, ctx: &egui::Context) -> bool {
@@ -1146,7 +1207,6 @@ impl Grid {
 
     fn select_card(&mut self, id: u64, focus: bool, toggle: bool) {
         if let Some(active) = &mut self.active {
-            active.inspector.open();
             active.select(id, toggle);
             if focus {
                 self.list = false;
@@ -1312,8 +1372,7 @@ impl Grid {
         }
         let mut selected = None;
         let mut open = None;
-        let mut deletion = None;
-        let mut ai_rename = None;
+        let mut file_action = None;
         egui::ScrollArea::vertical()
             .id_salt(if focus { "search_rows" } else { "file_rows" })
             .max_height(if focus { 285.0 } else { f32::INFINITY })
@@ -1355,27 +1414,7 @@ impl Grid {
                     painter.rect_filled(row, 7, theme.card.gamma_multiply(highlight));
                     if !focus {
                         design::context_menu(&hit, |ui| {
-                            if card.present {
-                                if design::menu_action(ui, theme, design::Icon::Open, "Open file") {
-                                    open = Some(active.project.root.join(&card.path));
-                                }
-                                if ui.button("Rename").clicked() {
-                                    ai_rename = Some(card.id);
-                                    ui.close();
-                                }
-                                ui.separator();
-                            }
-                            if let Some(action) =
-                                Deletion::menu(ui, theme, "file", card.present, || {
-                                    DeleteTarget::Item {
-                                        project: active.project.clone(),
-                                        path: card.path.clone(),
-                                        folder: false,
-                                    }
-                                })
-                            {
-                                deletion = Some(action);
-                            }
+                            file_action = workspace::menu(ui, theme, active, card.id, false);
                         });
                     }
                     let symbol = Rect::from_center_size(
@@ -1435,11 +1474,8 @@ impl Grid {
                     }
                 }
             });
-        if deletion.is_some() {
-            self.deletion = deletion;
-        }
-        if let Some(id) = ai_rename {
-            self.ai_rename(id, ui.ctx());
+        if let Some(action) = file_action {
+            self.workspace_action(action, ui.ctx());
         }
         if let Some(id) = selected {
             self.select_card(id, focus, !focus && keyboard::toggle_selection(ui.ctx()));
@@ -1479,7 +1515,7 @@ impl Grid {
         if let Some(index) = focus {
             active.expand_group_for(active.layout.cards[index].id, ctx);
         }
-        let collapsed = active.collapsed_groups();
+        let mut collapsed = active.collapsed_groups();
         let unobstructed = |point| {
             rect.contains(point)
                 && ctx
@@ -1490,37 +1526,46 @@ impl Grid {
         if active.selected().is_some() && !active.inspector.hidden {
             working_view.max.x -= inspector::width(rect) + 2.0 * inspector::GUTTER;
         }
-        let inspector_bounds = inspector::input_bounds(ctx, rect, active.selected().is_some());
+        let inspector_bounds = inspector::input_bounds(ctx, rect, active.selected().is_some() && !active.inspector.hidden);
         let interactive_canvas = |point| {
             !inspector_bounds.is_some_and(|bounds| bounds.contains(point)) && unobstructed(point)
         };
-        let (primary_press, primary_release, primary_down) = ctx.input(|input| {
+        let (primary_press, primary_release, primary_down, secondary_presses, secondary_down) = ctx.input(|input| {
             let mut press = None;
             let mut release = None;
+            let mut secondary_presses = Vec::new();
             for event in &input.events {
                 if let egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed, modifiers,
+                    pos, button, pressed, modifiers,
                 } = *event
                 {
-                    if pressed {
-                        press = Some((pos, modifiers));
-                    } else {
-                        release = Some(pos);
+                    match (button, pressed) {
+                        (egui::PointerButton::Primary, true) => press = Some((pos, modifiers)),
+                        (egui::PointerButton::Primary, false) => release = Some(pos),
+                        (egui::PointerButton::Secondary, true) => secondary_presses.push((pos, modifiers)),
+                        _ => {}
                     }
                 }
             }
-            (press, release, input.pointer.primary_down())
+            (press, release, input.pointer.primary_down(), secondary_presses, input.pointer.secondary_down())
         });
         if let Some((_, modifiers)) = primary_press.filter(|(point, _)| interactive_canvas(*point)) {
             self.canvas_drag_modifiers = Some(modifiers);
         }
         let drag_modifiers = self.canvas_drag_modifiers.unwrap_or_default();
-        let wire_press = drag_modifiers.matches_exact(egui::Modifiers::SHIFT);
-        let cut_press = drag_modifiers.matches_exact(egui::Modifiers::CTRL);
+        let gestures_enabled = canvas_input && !primary_down
+            && self.export_drag.is_none() && self.export_handoff.is_none();
+        let wire_press = secondary_presses.iter().any(|&(pos, modifiers)| {
+            modifiers.matches_exact(egui::Modifiers::SHIFT) && interactive_canvas(pos)
+        });
+        let cut_press = secondary_presses.iter().any(|&(pos, modifiers)| {
+            modifiers.matches_exact(egui::Modifiers::CTRL) && interactive_canvas(pos)
+        });
+        let wire_button = self.canvas_wire_button || gestures_enabled && (wire_press || cut_press);
+        self.canvas_wire_button = wire_button && secondary_down;
         let additive_box = drag_modifiers.matches_exact(egui::Modifiers::CTRL | egui::Modifiers::SHIFT);
-        let reserved_drag = wire_press || cut_press || additive_box;
+        let reserved_drag = wire_button || additive_box;
         if background.clicked() && canvas_input && !reserved_drag {
-            active.inspector.navigate(ctx.input(|i| i.time));
             active.clear_selection();
         }
         let mut titles_only = self.settings.canvas_titles_only;
@@ -1692,9 +1737,6 @@ impl Grid {
             .filter(|_| canvas_input && !primary_down && !middle_held && self.export_drag.is_none());
         let scroll_motion = pointer.is_some()
             && (scroll_pan.length_sq() > 0.0001 || (scroll_zoom - 1.0).abs() > 0.0001);
-        if fit_bounds || scale != 1.0 || manual_pan || scroll_motion {
-            active.inspector.navigate(ctx.input(|i| i.time));
-        }
         if manual_pan || scroll_motion || self.export_drag.is_some() {
             active.camera = None;
         }
@@ -1850,11 +1892,58 @@ impl Grid {
                 {
                     let id = card.id;
                     active.start_move();
+                    if active.card_drag.is_none() {
+                        active.card_drag = Some(if active.selection.contains(&id) {
+                            active.selection.clone()
+                        } else { HashSet::from([id]) });
+                    }
                     active.translate_cards(id, delta / zoom);
                     active.camera = None;
                     active.mark_edited(ctx);
                 }
             }
+        }
+        let mut drag_frames = None;
+        let mut drop_hint = None;
+        if active.move_start.is_some() && (!ctx.input(|i| i.focused) || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+            active.cancel_move(ctx);
+        } else if let Some(ids) = &active.card_drag {
+            let start = active.move_start.as_ref().unwrap();
+            let frames = active.group_bounds(zoom, |card| {
+                Rect::from_min_size(screen(*start.get(&card.id).unwrap_or(&card.point)), card_size * zoom)
+            });
+            let pointer = primary_release.or_else(|| ctx.pointer_latest_pos())
+                .filter(|&p| interactive_canvas(p));
+            let target = pointer.and_then(|p| frames.iter().position(|bounds| bounds.frame.contains(p)));
+            if primary_down {
+                if let Some(pointer) = pointer {
+                    let groups = &active.layout.folders;
+                    let message = if let Some(index) = target {
+                        (!ids.is_subset(&groups[index].members)).then(|| format!("Add to {}", groups[index].name))
+                    } else {
+                        let mut sources = groups.iter().filter(|group| !ids.is_disjoint(&group.members));
+                        sources.next().map(|first| if sources.next().is_some() {
+                            "Remove from groups".to_owned()
+                        } else { format!("Remove from {}", first.name) })
+                    };
+                    drop_hint = message.map(|label| (pointer, target, label));
+                }
+                drag_frames = Some(frames);
+            } else if primary_release.is_some() && pointer.is_some() {
+                let ids = ids.clone();
+                let delta = ctx.input(|i| i.pointer.delta()) / zoom;
+                for id in &ids {
+                    let card = &mut active.layout.cards[active.by_id[id]];
+                    card.point = (Vec2::from(card.point) + delta).into();
+                }
+                active.transfer_cards(&ids, target, ctx);
+                collapsed = active.collapsed_groups();
+                active.mark_dirty(ctx);
+            } else {
+                active.cancel_move(ctx);
+            }
+        } else if !primary_down {
+            active.finish_move();
         }
         let group_offset = export_preview.and_then(|(id, pos)| {
             active
@@ -1881,7 +1970,7 @@ impl Grid {
         };
         let focused_widget = ctx.memory(|m| m.focused());
         let primary = egui::PointerButton::Primary;
-        if !canvas_input || manual_pan || wire_press || cut_press {
+        if !canvas_input || manual_pan || wire_button {
             active.marquee = None;
         } else if background.drag_started_by(primary) {
             active.marquee = ctx.input(|input| {
@@ -1917,7 +2006,6 @@ impl Grid {
                 if active.selected.is_none() {
                     active.selected = active.selection.iter().copied().min();
                 }
-                active.inspector.navigate(ctx.input(|input| input.time));
             }
             active.marquee = None;
         } else if !ctx.input(|input| input.pointer.primary_down()) {
@@ -1949,15 +2037,7 @@ impl Grid {
                 visible.push(dragged);
             }
         }
-        let gestures_enabled = canvas_input && self.preferences.is_none()
-            && self.deletion.is_none()
-            && self.new_project.is_none()
-            && self.option_search.is_none()
-            && !self.search
-            && self.export_drag.is_none()
-            && self.export_handoff.is_none();
-        let cut = if gestures_enabled && self.quick_preview.is_none()
-            && (cut_press || self.cutter.in_progress())
+        let cut = if gestures_enabled && (cut_press || self.cutter.in_progress())
         {
             // Hit testing also reads the egui context. Release the input lock first.
             let events = ctx.input(|input| input.events.clone());
@@ -1989,7 +2069,7 @@ impl Grid {
                 false
             };
         design::canvas_background(theme, &painter, rect, pan, zoom);
-        let group_bounds = active.group_bounds(zoom, &card_rect);
+        let group_bounds = drag_frames.unwrap_or_else(|| active.group_bounds(zoom, &card_rect));
         active.paint_group_frames(&painter, &group_bounds, theme);
         let endpoint = |card: &Card| {
             collapsed
@@ -2120,9 +2200,7 @@ impl Grid {
             true
         });
         let mut drag_selection = None;
-        let mut group_selection_from = None;
-        let mut ai_rename_from = None;
-        let mut delete_card = None;
+        let mut file_action = None;
         let mut open = None;
         let preview = self.wire_gesture.preview();
         if let Some((from, target, cursor)) = preview {
@@ -2144,7 +2222,7 @@ impl Grid {
         }
         let detailed_thumbnails = visible.len() <= 44 && zoom >= 0.46;
         for (visible_index, (i, card_rect)) in visible.into_iter().enumerate() {
-            let card = &mut active.layout.cards[i];
+            let card = &active.layout.cards[i];
             let exporting = export_preview.is_some_and(|(id, _)| id == card.id);
             let mut card_painter = if exporting {
                 ctx.layer_painter(egui::LayerId::new(
@@ -2223,52 +2301,16 @@ impl Grid {
                 response.clone()
             };
             if !reserved_drag && response.drag_started_by(egui::PointerButton::Primary) {
-                if active.selected.is_none() {
-                    active.inspector.minimize();
-                }
                 if !active.selection.contains(&card.id) {
                     drag_selection = Some(card.id);
                 }
             }
-            if !reserved_drag && response.dragged_by(egui::PointerButton::Primary) {
-                active.inspector.navigate(ctx.input(|i| i.time));
-            }
-            if interaction.clicked() && !keyboard::space(&response) && !wire_press && !additive_box && cut.strokes.is_empty() {
+            if interaction.clicked() && !keyboard::space(&response) && !reserved_drag {
                 click = Some(card.id);
             }
-            if !gesture_active
-                && !cutting
-                && self.export_drag.is_none()
-            {
+            if !wire_button && self.export_drag.is_none() {
                 design::context_menu(&interaction, |ui| {
-                    if card.present
-                        && design::menu_action(ui, theme, design::Icon::Open, "Open file")
-                    {
-                        open = Some(path.clone());
-                    }
-                    if card.present && ui.button("Rename").clicked() {
-                        ai_rename_from = Some(card.id);
-                        ui.close();
-                    }
-                    if ui
-                        .add(egui::Button::new("Group on canvas").shortcut_text("Ctrl+G"))
-                        .clicked()
-                    {
-                        group_selection_from = Some(card.id);
-                        ui.close();
-                    }
-                    if card.present {
-                        ui.separator();
-                    }
-                    if let Some(action) =
-                        Deletion::menu(ui, theme, "file", card.present, || DeleteTarget::Item {
-                            project: active.project.clone(),
-                            path: card.path.clone(),
-                            folder: false,
-                        })
-                    {
-                        delete_card = Some(action);
-                    }
+                    file_action = workspace::menu(ui, theme, active, card.id, false);
                 });
             }
             if (interaction.double_clicked() || keyboard::enter(&response))
@@ -2506,7 +2548,17 @@ impl Grid {
                 egui::StrokeKind::Inside,
             );
         }
-        active.canvas_group_controls(ui, &painter, &group_bounds, zoom, theme, reserved_drag);
+        active.canvas_group_controls(ui, &painter, &group_bounds, zoom, theme, reserved_drag, wire_button);
+        if let Some((pointer, target, label)) = drop_hint {
+            if let Some(index) = target {
+                painter.rect_stroke(group_bounds[index].frame, 9, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Inside);
+            }
+            let galley = design::fit_line(&painter, &label, egui::FontId::proportional(13.), theme.accent_text, rect.width().min(260.) - 20.);
+            let size = galley.size() + vec2(16., 10.);
+            let pos = (pointer + vec2(14., 16.)).min(rect.max - size).max(rect.min);
+            painter.rect_filled(Rect::from_min_size(pos, size), 6, theme.accent);
+            painter.galley(pos + vec2(8., 5.), galley, theme.accent_text);
+        }
         if let Some((bounds, _)) = marquee {
             painter.rect(
                 bounds,
@@ -2517,9 +2569,6 @@ impl Grid {
             );
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if let Some(id) = group_selection_from {
-            active.group_selection(ctx, Some(id));
-        }
         if let Some(id) = drag_selection {
             active.select(id, false);
         }
@@ -2529,7 +2578,6 @@ impl Grid {
         }
         if !primary_down {
             self.canvas_drag_modifiers = None;
-            active.finish_move();
         }
         let import_clicked = active.layout.cards.is_empty()
             && design::empty_canvas(
@@ -2540,8 +2588,8 @@ impl Grid {
                 self.imports.is_empty() && self.deletion.is_none() && self.new_project.is_none(),
             );
 
-        if let Some(id) = ai_rename_from {
-            self.ai_rename(id, ctx);
+        if let Some(action) = file_action {
+            self.workspace_action(action, ctx);
             return;
         }
         if !self.picker_import.is_empty() {
@@ -2607,9 +2655,6 @@ impl Grid {
             if let Err(error) = open_file(&path) {
                 self.status = error
             }
-        }
-        if delete_card.is_some() {
-            self.deletion = delete_card;
         }
         if import_clicked {
             self.pick_files_to_import();
@@ -2872,7 +2917,9 @@ impl eframe::App for Grid {
                 content
             })
             .inner;
+
         self.details(ctx, content);
+        self.notifications(ctx, content);
         self.dialogs(ctx);
         self.conflict_dialog(ctx);
         self.rename_group_dialog(ctx);
@@ -3420,18 +3467,22 @@ mod tests {
         let project = active.project.id.clone();
         let (sender, receiver) = mpsc::channel();
         sender
-            .send((
+            .send(ImportResult {
                 project,
-                vec![(
+                items: vec![(
                     root.join("notes.txt"),
                     Ok(storage::Imported::Existing("notes.txt".into())),
                 )],
-                [0., 0.],
-                true,
-                None,
-            ))
+                point: [0., 0.],
+                first_new_id: active.layout.next_id,
+                group_imports: true,
+                ai_error: None,
+            })
             .unwrap();
-        grid.imports.push(receiver);
+        let (job, _) = import_progress::Job::new(
+            active.project.id.clone(), 1, receiver, ctx.clone(),
+        );
+        grid.imports.push(job);
         grid.finish_imports(&ctx);
         let active = grid.active.as_ref().unwrap();
         assert_eq!(active.layout.cards.len(), 1);
@@ -3587,7 +3638,7 @@ fn canvas_left_drag_selects_and_middle_drag_pans_over_cards() -> std::io::Result
 }
 
 #[test]
-fn left_button_wire_gestures_and_touchpad_input_leave_cards_in_place() -> std::io::Result<()> {
+fn right_button_wire_gestures_and_touchpad_input_leave_cards_in_place() -> std::io::Result<()> {
     let fixture = tempfile::tempdir()?;
     let ctx = egui::Context::default();
     let mut grid = Grid::open(fixture.path().join("data"), &ctx, Instant::now())?;
@@ -3613,7 +3664,7 @@ fn left_button_wire_gestures_and_touchpad_input_leave_cards_in_place() -> std::i
     };
     let button = |pos, pressed, modifiers| egui::Event::PointerButton {
         pos,
-        button: egui::PointerButton::Primary,
+        button: egui::PointerButton::Secondary,
         pressed,
         modifiers,
     };
@@ -3623,6 +3674,10 @@ fn left_button_wire_gestures_and_touchpad_input_leave_cards_in_place() -> std::i
     let start = pos2(150., 150.);
     let end = pos2(450., 150.);
     draw(&mut grid, vec![egui::Event::PointerMoved(start)], plain);
+    draw(&mut grid, vec![button(start, true, shift)], shift);
+    draw(&mut grid, vec![button(start, false, plain)], plain);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert!(grid.active.as_ref().unwrap().layout.wires.is_empty());
     draw(&mut grid, vec![button(start, true, shift)], shift);
     draw(&mut grid, vec![egui::Event::PointerMoved(end)], plain);
     draw(&mut grid, vec![button(end, false, plain)], plain);
@@ -3649,6 +3704,11 @@ fn left_button_wire_gestures_and_touchpad_input_leave_cards_in_place() -> std::i
     assert!((anchored - (local - vec2(3., 4.))).length() < 0.01);
     assert_eq!(layout.cards[0].point, [100., 100.]);
     assert_eq!(layout.cards[1].point, [400., 100.]);
+    let card = origin + Vec2::from(layout.pan) + vec2(150., 150.) * layout.zoom.unwrap();
+    draw(&mut grid, vec![egui::Event::PointerMoved(card)], plain);
+    draw(&mut grid, vec![button(card, true, plain)], plain);
+    draw(&mut grid, vec![button(card, false, plain)], plain);
+    assert!(egui::Popup::is_any_open(&ctx));
     Ok(())
 }
 
@@ -3663,6 +3723,7 @@ fn duplicate_transfer_waits_for_choice() -> std::io::Result<()> {
     let dest = folder.join("duplicate.txt");
     let mut grid = Grid::open(tmp.path().join("data"), &ctx, Instant::now())?;
     grid.add_project(root, false, &ctx);
+    let project = grid.active.as_ref().unwrap().project.id.clone();
     for choice in [
         organization::Decision::Ignore,
         organization::Decision::Both,
@@ -3676,6 +3737,9 @@ fn duplicate_transfer_waits_for_choice() -> std::io::Result<()> {
         loop {
             if let Some((_, _, reply)) = grid.conflicts.lock().unwrap().pop_front() {
                 assert_eq!(fs::read_to_string(&dest)?, "original");
+                let (label, value) = grid.background_import(&project).unwrap();
+                assert!(label.contains("Waiting for file choice") && label.contains("duplicate.txt"));
+                assert_eq!(value, Some(0.));
                 reply.send(choice).unwrap();
                 break;
             }
@@ -3687,6 +3751,7 @@ fn duplicate_transfer_waits_for_choice() -> std::io::Result<()> {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(grid.background_import(&project).is_none());
         match choice {
             organization::Decision::Ignore => {
                 assert!(source.is_file());

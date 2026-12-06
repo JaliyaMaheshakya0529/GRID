@@ -1,5 +1,5 @@
 use super::{
-    Active, Card, DeleteTarget, Deletion, Grid, Path, Theme, design, egui, open_file, pos2, vec2,
+    Active, Card, Grid, Path, Theme, design, egui, open_file, pos2, vec2,
 };
 use crate::motion::Motion;
 use std::collections::HashSet;
@@ -28,26 +28,7 @@ impl Grid {
         let theme = self.theme;
         let id = egui::Id::new("file-inspector");
         let now = ctx.input(|i| i.time);
-        let busy = ctx
-            .pointer_hover_pos()
-            .is_some_and(|p| panel_rect(content, 1.).expand(6.).contains(p))
-            || self
-                .active
-                .as_ref()
-                .and_then(Active::selected)
-                .is_some_and(|c| self.editing_name(c.id))
-            || ctx.wants_keyboard_input()
-            || egui::Popup::is_any_open(ctx)
-            || self.deletion.is_some()
-            || self.new_project.is_some()
-            || self.option_search.is_some();
-        let expanded = selected
-            && self.active.as_mut().is_some_and(|a| {
-                if let Some(delay) = a.inspector.update(now, busy) {
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
-                }
-                !a.inspector.hidden
-            });
+        let expanded = selected && self.active.as_ref().is_some_and(|a| !a.inspector.hidden);
         let animate = ctx.style().animation_time > 0.;
         let target = if expanded { 1. } else { 0. };
         let t = ctx.data_mut(|d| {
@@ -57,7 +38,7 @@ impl Grid {
         if t != target {
             ctx.request_repaint();
         }
-        if !selected && t == 0. {
+        if !expanded && t == 0. {
             if !self.status.is_empty() {
                 egui::Area::new(id.with("message"))
                     .order(egui::Order::Foreground)
@@ -166,6 +147,7 @@ impl Grid {
         let relative = card.path.clone();
         let path = active.project.root.join(&relative);
         let present = card.present;
+        let mut rename = false;
         let close = ui
             .horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -177,13 +159,15 @@ impl Grid {
                         false,
                         true,
                     );
-                    ui.add_sized(
+                    rename = ui.add_sized(
                         [ui.available_width(), 34.],
                         egui::Label::new(design::heading(theme, &card.name(), 16.))
                             .truncate()
+                            .sense(egui::Sense::click())
                             .halign(egui::Align::Min),
                     )
-                    .on_hover_text(card.name());
+                    .on_hover_text(if present { format!("{} · Rename (F2)", card.name()) } else { card.name().to_owned() })
+                    .clicked() && present;
                     close
                 })
                 .inner
@@ -193,6 +177,7 @@ impl Grid {
         if ui.is_enabled() && ui.ctx().data(|d| d.get_temp::<u64>(key)) == Some(id) {
             ui.ctx().data_mut(|d| d.remove::<u64>(key));
             close.request_focus();
+            self.focused_file = None;
             close.scroll_to_me(None);
         }
         if close.clicked() {
@@ -214,16 +199,23 @@ impl Grid {
             .on_hover_text(relative.display().to_string());
         }
         ui.add_space(4.0);
-        let editing = self.editing_name(id);
+        if rename {
+            self.ai_rename(id, ui.ctx());
+        }
+        self.rename_editor(ui, id);
+        if present && !self.editing_name(id)
+            && let Some(texture) = self.thumbnails.visible(path.clone(), super::ThumbnailSize::Compact)
+        {
+            let (rect, preview) = ui.allocate_exact_size(vec2(ui.available_width(), 104.), egui::Sense::click());
+            super::preview::paint(ui.painter(), rect, &texture, 1., 0.);
+            if preview.on_hover_text("Preview file (Space)").clicked() {
+                self.quick_preview = Some(id);
+            }
+        }
         let active = self.active.as_mut().unwrap();
-        let narrow = ui.available_width() < 252.;
-        let mut rename = false;
         ui.horizontal_wrapped(|ui| {
             if present {
-                if !editing && !narrow {
-                    rename = ui.add(design::secondary("Rename")).clicked();
-                }
-                if ui.add(design::primary(theme, "Open")).clicked() {
+                if ui.add(design::primary(theme, "Open file")).clicked() {
                     if let Err(error) = open_file(&path) {
                         self.status = error;
                     }
@@ -252,19 +244,6 @@ impl Grid {
                     }
                 }
             }
-            ui.menu_button("•••", |ui| {
-                if let Some(action) =
-                    Deletion::menu(ui, theme, "file", present, || DeleteTarget::Item {
-                        project: active.project.clone(),
-                        path: relative,
-                        folder: false,
-                    })
-                {
-                    self.deletion = Some(action);
-                }
-            })
-            .response
-            .on_hover_text("File actions");
             if self.list && ui.button("Show on canvas").clicked() {
                 self.center_on = Some(id);
                 self.list = false;
@@ -272,13 +251,6 @@ impl Grid {
         });
         ui.add_space(4.0);
         ui.separator();
-        if present && narrow && !editing {
-            rename = ui.add(design::secondary("Rename")).clicked();
-        }
-        if rename {
-            self.ai_rename(id, ui.ctx());
-        }
-        self.rename_editor(ui, id);
         let active = self.active.as_mut().unwrap();
         ui.label(design::heading(theme, "Connections", 15.0));
         let (changed, focus) = connection_rows(
@@ -449,7 +421,7 @@ fn connection_rows(
     }
     if !found {
         ui.label(
-            egui::RichText::new("Shift+left-drag across two files.")
+            egui::RichText::new("Shift+right-drag across two files.")
                 .small()
                 .color(theme.muted),
         );
@@ -525,53 +497,17 @@ fn smooth(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-#[derive(Default)]
 pub(super) struct Visibility {
     pub hidden: bool,
-    deadline: Option<f64>,
-}
-impl Visibility {
-    pub fn open(&mut self) {
-        self.hidden = false;
-        self.deadline = None;
-    }
-    pub fn minimize(&mut self) {
-        self.hidden = true;
-        self.deadline = None;
-    }
-    pub fn navigate(&mut self, now: f64) {
-        if !self.hidden {
-            self.deadline = Some(now + 0.85);
-        }
-    }
-    fn update(&mut self, now: f64, busy: bool) -> Option<f64> {
-        if busy {
-            self.deadline = None;
-        }
-        let remaining = self.deadline? - now;
-        if remaining > 0. {
-            return Some(remaining);
-        }
-        self.minimize();
-        None
-    }
 }
 
-#[test]
-fn navigation_waits_and_panel_use_cancels() {
-    let mut v = Visibility::default();
-    v.navigate(0.);
-    assert!(v.update(0.5, false).is_some());
-    v.update(0.6, true);
-    v.update(2., false);
-    assert!(!v.hidden);
-    v.navigate(3.);
-    v.navigate(3.7);
-    assert!(v.update(4., false).is_some());
-    v.update(5., false);
-    assert!(v.hidden);
-    v.open();
-    assert!(!v.hidden);
+impl Default for Visibility {
+    fn default() -> Self { Self { hidden: true } }
+}
+
+impl Visibility {
+    pub fn open(&mut self) { self.hidden = false; }
+    pub fn minimize(&mut self) { self.hidden = true; }
 }
 
 #[test]

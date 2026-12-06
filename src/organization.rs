@@ -372,7 +372,7 @@ impl Grid {
                 let title = if review.opening {
                     "Organize this folder"
                 } else {
-                    "Rearrange items"
+                    "Rearrange files on disk"
                 };
                 if super::design::dialog_header(ui, theme, title, "Close organization review", true)
                     .clicked()
@@ -667,6 +667,7 @@ pub(super) fn replace_file(
     source: &Path,
     dest: &Path,
     moving: bool,
+    mut progress: impl FnMut(f32),
 ) -> io::Result<()> {
     let folder = dest
         .parent()
@@ -707,9 +708,10 @@ pub(super) fn replace_file(
         let mut tmp = tempfile::Builder::new()
             .prefix(".grid-import-")
             .tempfile_in(folder)?;
-        io::copy(&mut fs::File::open(source)?, tmp.as_file_mut())?;
+        storage::copy_with_progress(&mut fs::File::open(source)?, tmp.as_file_mut(), &mut progress)?;
         tmp.as_file().sync_all()?;
         tmp.persist(dest)?;
+        progress(1.);
     }
     Ok(())
 }
@@ -759,7 +761,7 @@ impl Grid {
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(!same_path, egui::Button::new("Replace existing"))
+                        .add_enabled(!same_path, super::design::danger(theme, "Replace existing"))
                         .on_hover_text("Use the incoming file in place of the existing file")
                         .clicked()
                     {

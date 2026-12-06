@@ -82,7 +82,9 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Open the focused file or folder", "Enter"),
             ("Preview a file", "Space"),
-            ("Show file details", "F2"),
+            ("Details", "Alt+Enter"),
+            ("Rename", "F2"),
+            ("Join or leave a canvas group", "Left-drag across its frame"),
             ("Item actions", "Shift+F10"),
             ("Toggle file selection", "Ctrl+Enter"),
             ("Select all matching files", "Ctrl+A"),
@@ -113,15 +115,15 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
                 "Two-finger scroll / Middle-drag / Alt+arrow",
             ),
             ("Zoom in / out", "Pinch / Ctrl+scroll / + or = / −"),
-            ("Connect files", "Shift+left-drag"),
-            ("Cut crossed connections", "Ctrl+left-drag"),
+            ("Connect files", "Shift+right-drag"),
+            ("Cut crossed connections", "Ctrl+right-drag"),
             ("Undo / redo canvas edits", "Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z"),
             ("Fit all cards", "0"),
             (
                 "Connect selected to focused card",
                 "Ctrl+arrow, then Ctrl+L",
             ),
-            ("Edit or remove connections", "F2, then Tab"),
+            ("Edit or remove connections", "Alt+Enter, then Tab"),
         ],
     ),
     (
@@ -197,6 +199,24 @@ impl Grid {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.label(design::heading(theme, "Appearance", 16.));
+                            let scale_id = ui.id().with("interface-size");
+                            let mut percent = ctx.data(|d| d.get_temp::<f32>(scale_id))
+                                .unwrap_or(ctx.zoom_factor() * 100.);
+                            ui.label("Interface size");
+                            ui.horizontal_wrapped(|ui| {
+                                let slider = ui.add(egui::Slider::new(&mut percent, 75.0..=150.0)
+                                    .suffix("%").step_by(5.).clamping(egui::SliderClamping::Edits));
+                                if slider.dragged() {
+                                    ctx.data_mut(|d| d.insert_temp(scale_id, percent));
+                                } else if slider.drag_stopped() || slider.changed() {
+                                    ctx.data_mut(|d| d.remove::<f32>(scale_id));
+                                    ctx.set_zoom_factor(percent / 100.);
+                                }
+                                if ui.button("Reset").clicked() {
+                                    ctx.data_mut(|d| d.remove::<f32>(scale_id));
+                                    ctx.set_zoom_factor(1.);
+                                }
+                            });
                             ui.horizontal(|ui| {
                                 let dark = ui.selectable_value(&mut mode, Mode::Dark, "Dark");
                                 let light = ui.selectable_value(&mut mode, Mode::Light, "Light");
@@ -207,9 +227,9 @@ impl Grid {
                             });
                             ui.add_space(10.);
                             ui.separator();
-                            ui.label(design::heading(theme, "Sidebar renaming", 16.));
+                            ui.label(design::heading(theme, "File naming", 16.));
                             ui.checkbox(&mut review_names, "Review AI names before applying");
-                            ui.colored_label(theme.muted, "When off, the sparkle renames the file as soon as generation finishes.");
+                            ui.colored_label(theme.muted, "When off, Rename with AI renames the file as soon as generation finishes.");
                             ui.add_space(10.);
                             ui.separator();
                             ui.label(design::heading(theme, "New imports", 16.));
@@ -217,7 +237,7 @@ impl Grid {
                             ui.colored_label(theme.muted, "Use file contents to name incoming files.");
                             ui.add_space(8.);
                             ui.checkbox(&mut group_imports, "Group cards by file type");
-                            ui.colored_label(theme.muted, "Groups affect the canvas only. Use Rearrange items to sort files into folders.");
+                            ui.colored_label(theme.muted, "Groups affect the canvas only. Use Rearrange files on disk to sort files into folders.");
 
                         });
                     return close.clicked();

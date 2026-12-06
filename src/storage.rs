@@ -470,16 +470,18 @@ pub enum Imported {
     Ignored,
 }
 
+#[cfg(test)]
 pub fn import(project: &Project, source: &Path) -> io::Result<Imported> {
-    import_file(project, source, None, None)
+    import_file(project, source, None, None, |_| {})
 }
 
+#[cfg(test)]
 pub fn copy_into_project(
     project: &Project,
     source: &Path,
     visibility: &FileVisibility,
 ) -> io::Result<Imported> {
-    import_file(project, source, Some(visibility), None)
+    import_file(project, source, Some(visibility), None, |_| {})
 }
 
 pub(super) fn import_file(
@@ -487,6 +489,7 @@ pub(super) fn import_file(
     source: &Path,
     copy: Option<&FileVisibility>,
     name: Option<&std::ffi::OsStr>,
+    progress: impl FnMut(f32),
 ) -> io::Result<Imported> {
     if !source.is_file() {
         return Err(io::Error::new(
@@ -508,7 +511,7 @@ pub(super) fn import_file(
         Err(_) => root.join("Imports").join(category(&source)),
     };
     ensure_folder(&root, &folder)?;
-    copy_to_folder(&root, &folder, &source, copy, name)
+    copy_to_folder(&root, &folder, &source, copy, name, progress)
 }
 
 pub fn ensure_folder(root: &Path, folder: &Path) -> io::Result<()> {
@@ -550,6 +553,7 @@ fn copy_to_folder(
     source: &Path,
     copy: Option<&FileVisibility>,
     name: Option<&std::ffi::OsStr>,
+    mut progress: impl FnMut(f32),
 ) -> io::Result<Imported> {
     let mut staged: Option<tempfile::NamedTempFile> = None;
     let original = name
@@ -590,16 +594,17 @@ fn copy_to_folder(
         let temp = if let Some(temp) = staged.take() {
             temp
         } else {
-            let mut input = fs::File::open(&source)?;
+            let mut input = fs::File::open(source)?;
             let mut temp = tempfile::Builder::new()
                 .prefix(".grid-import-")
                 .tempfile_in(&folder)?;
-            io::copy(&mut input, &mut temp)?;
+            copy_with_progress(&mut input, temp.as_file_mut(), &mut progress)?;
             temp.as_file().sync_all()?;
             temp
         };
         match temp.persist_noclobber(&candidate) {
             Ok(_) => {
+                progress(1.);
                 return candidate
                     .strip_prefix(&root)
                     .map(Path::to_path_buf)
@@ -612,6 +617,52 @@ fn copy_to_folder(
             Err(failure) => return Err(failure.error),
         }
     }
+}
+
+pub(super) fn copy_with_progress(
+    input: &mut fs::File,
+    output: &mut fs::File,
+    mut progress: impl FnMut(f32),
+) -> io::Result<()> {
+    use std::io::{Read, Write};
+    let length = input.metadata()?.len();
+    progress(0.);
+    let mut copied = 0_u64;
+    let mut reported = 0;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = match input.read(&mut buffer) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if read == 0 {
+            return Ok(());
+        }
+        output.write_all(&buffer[..read])?;
+        copied += read as u64;
+        let percent = (100 * u128::from(copied.min(length)) / u128::from(length.max(1))) as u8;
+        if percent > reported && percent < 100 {
+            reported = percent;
+            progress(f32::from(percent) / 100.);
+        }
+    }
+}
+
+#[test]
+fn import_reports_bytes_and_reaches_complete_when_the_copy_is_published() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("project");
+    fs::create_dir(&root)?;
+    let source = dir.path().join("cover.png");
+    let bytes = vec![0xAB; 256 * 1024];
+    fs::write(&source, &bytes)?;
+    let project = Project { id: "copy-progress".into(), root, managed: false };
+    let mut progress = Vec::new();
+    let result = import_file(&project, &source, None, None, |value| progress.push(value))?;
+    assert_eq!(progress, [0., 0.25, 0.5, 0.75, 1.]);
+    let Imported::Added(path) = result else { panic!("expected a new file") };
+    assert_eq!(fs::read(project.root.join(path))?, bytes);
+    Ok(())
 }
 
 pub(super) fn identical_files(first: &Path, second: &Path) -> io::Result<bool> {
