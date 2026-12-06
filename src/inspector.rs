@@ -276,42 +276,48 @@ impl Grid {
         ui.separator();
         ui.label(design::heading(theme, "Groups", 15.));
         let groups = &active.layout.folders;
-        if groups.iter().any(|g| !ids.is_subset(&g.members)) {
+        if groups.iter().any(|g| !g.members.is_empty() && !ids.is_subset(&g.members)) {
             egui::ComboBox::from_id_salt("group-destination")
                 .width(ui.available_width())
+                .height(240.)
                 .selected_text("Move to group…")
                 .show_ui(ui, |ui| {
                     action = super::workspace::group_destinations(ui, active, ids);
                 });
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui.add(design::secondary("Create group")).clicked() {
+        let removable = groups.iter().any(|group| !ids.is_disjoint(&group.members));
+        let width = ui.available_width();
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let measure = |label: &str| {
+            ui.painter().layout_no_wrap(label.to_owned(), font.clone(), theme.text).size().x
+                + 2. * ui.spacing().button_padding.x
+        };
+        let create = measure("Create group");
+        let remove = measure("Remove from group");
+        let spare = width - create - remove - ui.spacing().item_spacing.x;
+        let stacked = removable && spare < 2.;
+        let (create_width, remove_width) = if removable && !stacked {
+            (create + spare / 2., remove + spare / 2.)
+        } else {
+            (width, width)
+        };
+        let mut buttons = |ui: &mut egui::Ui| {
+            if ui.add_sized([create_width, 34.], design::secondary("Create group")).clicked() {
                 action = Some(Action::Group(card.id));
             }
-            if groups.iter().any(|group| !ids.is_disjoint(&group.members))
-                && ui.add(design::secondary("Remove from group")).clicked()
+            if removable
+                && ui.add_sized([remove_width, 34.], design::secondary("Remove from group")).clicked()
             {
                 action = Some(Action::Transfer(ids.clone(), None));
             }
-        });
+        };
+        if stacked { ui.vertical(&mut buttons); } else { ui.horizontal(&mut buttons); }
         if let Some(action) = action {
             self.workspace_action(action, ui.ctx());
         }
     }
 
     pub(super) fn notifications(&mut self, ctx: &egui::Context, content: egui::Rect) {
-        if let Some(active) = &self.active
-            && let Some(job) = self.imports.iter().find(|job| job.project == active.project.id && job.can_stop())
-        {
-            egui::Area::new(egui::Id::new("stop-import-renaming"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(content.left_top() + vec2(GUTTER, GUTTER))
-                .show(ctx, |ui| {
-                    if ui.button("Stop auto-renaming").on_hover_text("Keep original names for the rest of this import").clicked() {
-                        job.stop();
-                    }
-                });
-        }
         let timer = egui::Id::new("notification-display-time");
         if self.status.is_empty() || (!self.imports.is_empty() && self.status.starts_with("Importing")) {
             ctx.data_mut(|data| data.remove::<(String, f64)>(timer));
@@ -642,10 +648,14 @@ fn long_names_keep_sidebar_actions_compact() -> std::io::Result<()> {
     let active = grid.active.as_mut().unwrap();
     active.add_file(name.into(), None);
     let id = active.layout.cards[0].id;
+    active.select(id, false);
+    active.group_selection(&ctx, None);
+    active.add_file("destination.txt".into(), Some([500., 0.]));
+    active.group_selection(&ctx, None);
     grid.ai_rename(id, &ctx);
     grid.status = "Added file ".repeat(100);
     for width in [182., 274.] {
-        let _ = ctx.run(Default::default(), |ctx| {
+        let output = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut body = ui.new_child(egui::UiBuilder::new().max_rect(
                     egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 800.)),
@@ -659,6 +669,14 @@ fn long_names_keep_sidebar_actions_compact() -> std::io::Result<()> {
                 assert!(body.min_rect().height() < 500., "{:?}", body.min_rect());
             });
         });
+        let row_y = |label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.y),
+                _ => None,
+            }).expect("the group action is visible")
+        };
+        let row_gap = row_y("Remove from group") - row_y("Create group");
+        assert_eq!(row_gap > 20., width < 200.);
     }
     Ok(())
 }

@@ -212,6 +212,7 @@ impl Grid {
             && self.export_handoff.is_none()
             && self.pending_transition.is_none()
             && self.relink.is_none()
+            && !self.hidden_items_open
             && !self.import_history.open
             && !egui::Popup::is_any_open(ctx)
     }

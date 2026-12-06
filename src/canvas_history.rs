@@ -32,10 +32,12 @@ struct Action {
     removed_groups: Vec<(usize, VirtualFolder)>,
     added_groups: Vec<(usize, VirtualFolder)>,
     visibility: Vec<(PathBuf, bool, bool)>,
+    archive: Option<(super::storage::FileVisibility, super::storage::FileVisibility)>,
+    reversed: bool,
 }
 
 fn same_group(a: &VirtualFolder, b: &VirtualFolder) -> bool {
-    a.name == b.name && a.members == b.members && a.import_category == b.import_category
+    a.hidden_key == b.hidden_key && a.name == b.name && a.members == b.members && a.import_category == b.import_category
 }
 
 fn wire_key(wire: &Wire) -> (u64, u64) {
@@ -57,6 +59,7 @@ impl Action {
     }
 
     fn apply(&self, active: &mut Active, redo: bool) -> bool {
+        let redo = redo != self.reversed;
         let layout = &mut active.layout;
         let (remove_groups, add_groups) = if redo {
             (&self.removed_groups, &self.added_groups)
@@ -175,6 +178,18 @@ impl Action {
                 paths.remove(path);
             }
         }
+        if let Some((before, after)) = &self.archive {
+            let archive = if redo { after } else { before };
+            layout.visibility.hidden_cards.clone_from(&archive.hidden_cards);
+            layout.visibility.hidden_wires.clone_from(&archive.hidden_wires);
+        }
+        if !self.visibility.is_empty() {
+            let visibility = &layout.visibility;
+            let hidden: std::collections::HashSet<_> = layout.cards.iter()
+                .filter(|card| visibility.is_hidden(&card.path))
+                .map(|card| card.path.clone()).collect();
+            layout.remove_matching(|path| hidden.contains(path));
+        }
         true
     }
 }
@@ -187,6 +202,7 @@ impl History {
             && action.removed_groups.is_empty()
             && action.added_groups.is_empty()
             && action.visibility.is_empty()
+            && action.archive.is_none()
         {
             return;
         }
@@ -251,9 +267,25 @@ impl History {
     }
 
     pub(super) fn record_removal(&mut self, before: &Layout, after: &Layout) {
+        self.record_visibility(before, after, false);
+    }
+
+    pub(super) fn record_restore(&mut self, before: &Layout, after: &Layout) {
+        self.record_visibility(after, before, true);
+    }
+
+    fn record_visibility(&mut self, before: &Layout, after: &Layout, reversed: bool) {
         let remaining: std::collections::HashSet<_> =
             after.cards.iter().map(|card| card.id).collect();
+        let before_points: std::collections::HashMap<_, _> = before.cards.iter()
+            .map(|card| (card.id, card.point)).collect();
         let mut action = Action {
+            reversed,
+            archive: Some((before.visibility.clone(), after.visibility.clone())),
+            moves: after.cards.iter().filter_map(|card| {
+                let old = *before_points.get(&card.id)?;
+                (old != card.point).then_some((card.id, old, card.point))
+            }).collect(),
             removed_cards: before
                 .cards
                 .iter()

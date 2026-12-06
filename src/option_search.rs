@@ -46,7 +46,7 @@ const OPTIONS: [(OptionAction, &str); 21] = [
     (OptionAction::Canvas, "Show canvas"),
     (OptionAction::Files, "Show project files"),
     (OptionAction::ResetView, "Reset canvas view"),
-    (OptionAction::Restore, "Restore hidden files and folders"),
+    (OptionAction::Restore, "Hidden items · Restore hidden files and folders"),
     (
         OptionAction::Preferences,
         "Preferences · Theme, keyboard shortcuts, and imports",
@@ -120,7 +120,7 @@ impl Grid {
                 if let Some(active) = &self.active {
                     for (index, group) in active.layout.folders.iter().enumerate() {
                         let label = format!("Move to group · {}", group.name);
-                        if !active.selection.is_subset(&group.members)
+                        if !group.members.is_empty() && !active.selection.is_subset(&group.members)
                             && storage::matches_search(&label.to_lowercase(), &query) {
                             groups.push((SearchResult::Option(OptionAction::MoveGroup(index)), label));
                         }
@@ -290,28 +290,7 @@ impl Grid {
             OptionAction::Canvas => self.list = false,
             OptionAction::Files => self.list = true,
             OptionAction::ResetView => self.reset_canvas(ctx),
-            OptionAction::Restore => {
-                if let Some(active) = &mut self.active {
-                    let mut layout = active.layout.clone();
-                    layout.visibility = Default::default();
-                    let path = self
-                        .data
-                        .join("layouts")
-                        .join(format!("{}.json", active.project.id));
-                    match storage::save(&path, &layout) {
-                        Ok(()) => {
-                            active.activity |= active.layout.visibility.has_hidden_items();
-                            active.layout = layout;
-                            active.dirty_at = None;
-                            active.restart_scan(ctx);
-                            self.status = "Restored hidden files and folders.".into();
-                        }
-                        Err(error) => {
-                            self.status = format!("Could not restore hidden items: {error}")
-                        }
-                    }
-                }
-            }
+            OptionAction::Restore => self.hidden_items_open = true,
             OptionAction::Preferences => self.open_preferences(ctx),
         }
     }

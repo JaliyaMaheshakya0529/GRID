@@ -20,6 +20,8 @@ pub const FOLDERS: [&str; 8] = [
 ];
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct VirtualFolder {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_key: Option<u64>,
     pub name: String,
     pub expanded: bool,
     pub members: HashSet<u64>,
@@ -112,9 +114,19 @@ pub struct Layout {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileVisibility {
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) hidden_cards: std::collections::BTreeMap<PathBuf, HiddenCard>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) hidden_wires: Vec<Wire>,
     pub(super) hidden_paths: HashSet<PathBuf>,
     #[serde(skip_serializing_if = "HashSet::is_empty")]
     pub(super) restored_files: HashSet<PathBuf>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct HiddenCard {
+    pub card: Card,
+    pub group: Option<u64>,
 }
 
 impl FileVisibility {
@@ -145,6 +157,10 @@ impl FileVisibility {
         self.restored_files
             .iter()
             .any(|file| file.starts_with(path))
+    }
+
+    pub(super) fn keeps_group(&self, key: Option<u64>) -> bool {
+        key.is_some_and(|key| self.hidden_cards.values().any(|card| card.group == Some(key)))
     }
 
     pub fn has_hidden_items(&self) -> bool {

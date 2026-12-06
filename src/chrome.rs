@@ -395,12 +395,32 @@ impl Grid {
                             if half_width > 0.0
                                 && let Some(active) = &self.active
                             {
-                                let title = Rect::from_center_size(
+                                let import = self.displayed_import(&active.project.id);
+                                let stop = import.filter(|job| job.can_stop());
+                                let mut title = Rect::from_center_size(
                                     center,
                                     vec2((2.0 * half_width).min(340.0), caption.height()),
                                 );
                                 let mut label = active.project.name().to_string();
-                                if let Some((name, progress)) = self.background_import(&active.project.id)
+                                if let Some(job) = stop {
+                                    let stop_width = 30.;
+                                    title.max.x = title.right().max(title.left() + stop_width + 2.);
+                                    title.max.x -= stop_width;
+                                    let button = Rect::from_min_size(
+                                        pos2(title.right(), title.center().y - 13.), vec2(stop_width, 26.),
+                                    );
+                                    // Native caption hit testing must leave the stop button to egui.
+                                    caption_bounds = Some(Rect::from_min_max(
+                                        caption.min, pos2(button.left(), caption.bottom()),
+                                    ));
+                                    let response = ui.interact(button, ui.id().with("stop-import-renaming"), Sense::click());
+                                    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Stop auto-renaming"));
+                                    design::paint_chrome_button(ui, theme, design::Icon::Stop, &response, false, true);
+                                    if response.on_hover_text("Stop auto-renaming").clicked() {
+                                        job.stop();
+                                    }
+                                }
+                                if let Some((name, progress)) = import.map(|job| job.progress())
                                     .or_else(|| self.background_rename().map(|(name, value)| (name, Some(value))))
                                 {
                                     label = name;
@@ -509,6 +529,10 @@ impl Grid {
         }
         if self.active.is_some() {
             if ui.selectable_value(&mut self.list, true, "Files").clicked() {
+                ui.close();
+            }
+            if ui.button("Hidden items").clicked() {
+                self.hidden_items_open = true;
                 ui.close();
             }
             if ui.button("Reset canvas view").clicked() {
@@ -966,6 +990,59 @@ mod tests {
                 .expect("the title bar displays the active project name");
             let title_center = title.pos + title.galley.size() / 2.0;
             assert!(title_center.distance(pos2(width / 2.0, TITLE_BAR_HEIGHT / 2.0)) < 1.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stop_button_cancels_the_displayed_batch_at_supported_widths() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let root = directory.path().join("project");
+        std::fs::create_dir(&root)?;
+        let source = root.join("a-very-long-filename-for-the-title-bar.txt");
+        std::fs::write(&source, "fixture")?;
+        let mut grid = Grid::open(directory.path().join("data"), &ctx, std::time::Instant::now())?;
+        grid.add_project(root, false, &ctx);
+        let project = grid.active.as_ref().unwrap().project.id.clone();
+
+        for width in [750., 1536.] {
+            grid.imports.clear();
+            let (_queued_tx, queued_rx) = std::sync::mpsc::channel();
+            let (_running_tx, running_rx) = std::sync::mpsc::channel();
+            let (queued, queued_progress) = super::super::import_progress::Job::new(
+                project.clone(), 1, queued_rx, ctx.clone(),
+            );
+            let (running, progress) = super::super::import_progress::Job::new(
+                project.clone(), 1, running_rx, ctx.clone(),
+            );
+            queued.stage(std::slice::from_ref(&source), [0., 0.]);
+            running.stage(std::slice::from_ref(&source), [0., 0.]);
+            progress.start(0, &source);
+            progress.phase(super::super::import_progress::Phase::Naming(0.5));
+            grid.imports.extend([queued, running]);
+
+            let mut draw = |events| {
+                let mut caption = None;
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(width, 460.))),
+                    events,
+                    ..Default::default()
+                }, |ctx| caption = grid.toolbar(ctx));
+                caption.unwrap()
+            };
+            let caption = draw(Vec::new());
+            let cursor = pos2(caption.right() + 15., TITLE_BAR_HEIGHT / 2.);
+            assert!(cursor.x < width - WINDOW_CONTROLS_WIDTH);
+            draw(vec![egui::Event::PointerMoved(cursor)]);
+            for pressed in [true, false] {
+                draw(vec![egui::Event::PointerButton {
+                    pos: cursor, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            assert!(progress.stopped());
+            assert!(!queued_progress.stopped());
         }
         Ok(())
     }

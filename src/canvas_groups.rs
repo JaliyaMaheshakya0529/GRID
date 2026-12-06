@@ -283,10 +283,12 @@ impl Active {
                     .fold(Rect::NOTHING, Rect::union)
             };
             let target = bounds(&before[index].members);
-            let delta = target.left_bottom() + vec2(0., CANVAS_GAP) - bounds(ids).min;
-            for id in ids {
-                let card = &mut self.layout.cards[self.by_id[id]];
-                card.point = (Vec2::from(card.point) + delta).into();
+            if target.is_positive() {
+                let delta = target.left_bottom() + vec2(0., CANVAS_GAP) - bounds(ids).min;
+                for id in ids {
+                    let card = &mut self.layout.cards[self.by_id[id]];
+                    card.point = (Vec2::from(card.point) + delta).into();
+                }
             }
         }
         for (index, group) in self.layout.folders.iter_mut().enumerate() {
@@ -299,7 +301,7 @@ impl Active {
         }
         self.layout
             .folders
-            .retain(|group| !group.members.is_empty());
+            .retain(|group| !group.members.is_empty() || self.layout.visibility.keeps_group(group.hidden_key));
         self.card_drag = Some(ids.clone());
         self.separate_canvas_items(&[], false, false);
         self.card_drag = None;
@@ -362,13 +364,14 @@ impl Active {
         }
         self.layout
             .folders
-            .retain(|group| !group.members.is_empty());
+            .retain(|group| !group.members.is_empty() || self.layout.visibility.keeps_group(group.hidden_key));
         let name = (1..)
             .map(|n| format!("Group {n}"))
             .find(|name| self.layout.folders.iter().all(|group| group.name != *name))
             .unwrap();
         let affected: Vec<_> = members.iter().copied().collect();
         self.layout.folders.push(super::storage::VirtualFolder {
+            hidden_key: None,
             import_category: None,
             name,
             expanded: true,
@@ -412,6 +415,7 @@ impl Active {
                 group.members.insert(id);
             } else {
                 self.layout.folders.push(super::storage::VirtualFolder {
+            hidden_key: None,
                     name: category.into(),
                     expanded: true,
                     members: [id].into(),
@@ -841,6 +845,7 @@ fn saved_document_frame_repair_and_drag_preserve_nearby_placements() -> std::io:
     let sheet = active.layout.cards[0].id;
     let project = active.project.id.clone();
     active.layout.folders.push(super::storage::VirtualFolder {
+        hidden_key: None,
         name: "Documents".into(),
         import_category: Some("Documents".into()),
         expanded: true,

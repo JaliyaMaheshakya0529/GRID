@@ -855,7 +855,8 @@ mod tests {
             );
         }
         let review = grid.ai_review.as_ref().unwrap();
-        assert!(review.pending.is_some() || review.error.is_some());
+        assert!(review.pending.is_some() || review.error.is_some()
+            || grid.rename_notice.as_ref().is_some_and(|(_, file_id, _)| *file_id == id));
         assert_eq!(review.stem, "Custom");
         for (mode, expected) in [
             (

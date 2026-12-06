@@ -15,6 +15,7 @@ mod grid_ai;
 mod grid_ai_runtime;
 mod import_history;
 mod import_progress;
+mod hidden_items;
 mod inspector;
 mod keyboard;
 mod motion;
@@ -201,7 +202,7 @@ impl Active {
         for group in &mut layout.folders {
             group.members.retain(|id| grouped.insert(*id));
         }
-        layout.folders.retain(|group| !group.members.is_empty());
+        layout.folders.retain(|group| !group.members.is_empty() || layout.visibility.keeps_group(group.hidden_key));
         for card in &mut layout.cards {
             card.search_text = Card::search_key(&card.path);
         }
@@ -467,7 +468,7 @@ fn export_handle(bounds: Rect, canvas: Rect, zoom: f32, titles_only: bool) -> Re
         );
     }
     Rect::from_min_max(
-        pos2(hit.left(), (bounds.bottom() - 42.0 * zoom).max(hit.top())),
+        pos2(hit.left(), (bounds.bottom() - 35.0 * zoom).max(hit.top())),
         hit.max,
     )
 }
@@ -532,6 +533,7 @@ struct Grid {
     search: bool,
     focus_search: bool,
     option_search: Option<String>,
+    hidden_items_open: bool,
     focus_option_search: bool,
     edit_menu_open: bool,
     edit_text_target: Option<egui::Id>,
@@ -634,6 +636,7 @@ impl Grid {
             search: false,
             focus_search: false,
             option_search: None,
+            hidden_items_open: false,
             focus_option_search: false,
             edit_menu_open: false,
             edit_text_target: None,
@@ -721,6 +724,7 @@ impl Grid {
     }
 
     fn switch_project(&mut self, project: Option<Project>, ctx: &egui::Context) {
+        self.hidden_items_open = false;
         if self.active.as_ref().map(|a| &a.project.id) == project.as_ref().map(|p| &p.id) {
             return;
         }
@@ -847,7 +851,10 @@ impl Grid {
         let group_imports = !self.settings.disable_import_groups;
         let first_new_id = active.layout.next_id;
         let (sender, receiver) = mpsc::channel();
-        let known_files: Vec<_> = active.by_path.keys().cloned().collect();
+        let known_files: Vec<_> = active.by_path.keys()
+            .chain(visibility.hidden_paths.iter())
+            .cloned()
+            .collect();
         let conflicts = std::sync::Arc::downgrade(&self.conflicts);
         let count = paths.len();
         let mut batch = match self.import_history.begin(&project, count) {
@@ -934,6 +941,16 @@ impl Grid {
                                     })
                                     .unwrap_or(dest)
                             };
+                            if !moving
+                                && let Ok(relative) = dest.strip_prefix(&root)
+                                && visibility.is_hidden(relative)
+                                && (dest == src || storage::identical_files(&src, &dest).unwrap_or(false))
+                            {
+                                let canonical = dest.canonicalize()?;
+                                return Ok(storage::Imported::Existing(
+                                    canonical.strip_prefix(&root).map_err(std::io::Error::other)?.to_owned(),
+                                ));
+                            }
                             if dest.exists()
                                 && (moving
                                     || copy
@@ -1070,6 +1087,8 @@ impl Grid {
                 .is_some_and(|active| active.project.id == project)
             {
                 let layout_path = self.data.join("layouts").join(format!("{project}.json"));
+                let root = self.settings.projects.iter().find(|item| item.id == project)
+                    .map(|item| item.root.clone());
                 let restored = (|| -> std::io::Result<()> {
                     let mut layout: Layout = storage::load(&layout_path)?;
                     let mut changed = false;
@@ -1080,7 +1099,16 @@ impl Grid {
                             | storage::Imported::Replaced(path),
                         ) = result
                         {
-                            changed |= layout.visibility.restore_file(path);
+                            let hidden = layout.is_hidden(path);
+                            if let Some(root) = &root {
+                                if layout.restore_hidden_item(path, root).is_some() {
+                                    changed = true;
+                                    continue;
+                                }
+                            } else {
+                                layout.visibility.restore_file(path);
+                            }
+                            changed |= hidden;
                         }
                         if group_imports && let Ok(storage::Imported::Added(path)) = result {
                             changed |= layout.pending_import_groups.insert(path.clone());
@@ -1134,13 +1162,15 @@ impl Grid {
                     ));
                     continue;
                 }
-                let unhidden = active.layout.visibility.restore_file(&path);
+                let unhidden = active.layout.is_hidden(&path);
+                let before_restore = unhidden.then(|| active.layout.clone());
+                let restored_card = active.restore_import_visibility(&path);
                 let indexed = active.by_path.get(&path).copied();
                 let was_missing = indexed.is_some_and(|index| !active.layout.cards[index].present);
                 // The file watcher can discover a new import before its batch finishes.
                 let newly_indexed =
                     indexed.is_none_or(|index| active.layout.cards[index].id >= first_new_id);
-                let position = ((added && newly_indexed) || (unhidden && indexed.is_none())).then_some([
+                let position = (restored_card.is_none() && ((added && newly_indexed) || (unhidden && indexed.is_none()))).then_some([
                     point[0] + (i % 4) as f32 * CELL.x,
                     point[1] + (i / 4) as f32 * CELL.y,
                 ]);
@@ -1149,8 +1179,12 @@ impl Grid {
                 if position.is_some() {
                     placed_ids.push(id);
                 }
-                if group_imports && added {
+                if group_imports && added && restored_card.is_none() {
                     group_ids.push(id);
+                }
+                if let Some(before) = before_restore {
+                    active.separate_canvas_items(&[id], false, false);
+                    active.history.record_restore(&before, &active.layout);
                 }
                 let restored = unhidden || was_missing;
                 if added || restored || replaced {
@@ -1871,7 +1905,18 @@ impl Grid {
                                         - Vec2::from(card.point);
                                     active.start_move();
                                     active.translate_cards(drag.card, delta);
-                                    active.finish_move();
+                                    let ids = if active.selection.contains(&drag.card) {
+                                        active.selection.clone()
+                                    } else {
+                                        HashSet::from([drag.card])
+                                    };
+                                    let start = active.move_start.as_ref().unwrap();
+                                    let frames = active.group_bounds(zoom, |card| {
+                                        Rect::from_min_size(screen(*start.get(&card.id).unwrap_or(&card.point)), card_size * zoom)
+                                    });
+                                    let target = frames.iter().position(|bounds| bounds.frame.contains(cursor));
+                                    active.transfer_cards(&ids, target, ctx);
+                                    collapsed = active.collapsed_groups();
                                     active.mark_edited(ctx);
                                 }
                                 ExportStep::HandOff => {
@@ -1917,7 +1962,6 @@ impl Grid {
                 }
             }
         }
-        let mut drag_frames = None;
         let mut drop_hint = None;
         if active.move_start.is_some() && (!ctx.input(|i| i.focused) || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
             active.cancel_move(ctx);
@@ -1929,8 +1973,9 @@ impl Grid {
             let pointer = primary_release.or_else(|| ctx.pointer_latest_pos())
                 .filter(|&p| interactive_canvas(p));
             let target = pointer.and_then(|p| frames.iter().position(|bounds| bounds.frame.contains(p)));
+            let keeps_membership = active.layout.folders.iter().any(|group| !ids.is_disjoint(&group.members));
             if primary_down {
-                if let Some(pointer) = pointer {
+                if let Some(pointer) = pointer.filter(|_| !keeps_membership) {
                     let groups = &active.layout.folders;
                     let message = if let Some(index) = target {
                         (!ids.is_subset(&groups[index].members)).then(|| format!("Add to {}", groups[index].name))
@@ -1942,7 +1987,6 @@ impl Grid {
                     };
                     drop_hint = message.map(|label| (pointer, target, label));
                 }
-                drag_frames = Some(frames);
             } else if primary_release.is_some() && pointer.is_some() {
                 let ids = ids.clone();
                 let delta = ctx.input(|i| i.pointer.delta()) / zoom;
@@ -1950,7 +1994,11 @@ impl Grid {
                     let card = &mut active.layout.cards[active.by_id[id]];
                     card.point = (Vec2::from(card.point) + delta).into();
                 }
-                active.transfer_cards(&ids, target, ctx);
+                if keeps_membership {
+                    active.finish_move();
+                } else {
+                    active.transfer_cards(&ids, target, ctx);
+                }
                 collapsed = active.collapsed_groups();
                 active.mark_dirty(ctx);
             } else {
@@ -2083,7 +2131,7 @@ impl Grid {
                 false
             };
         design::canvas_background(theme, &painter, rect, pan, zoom);
-        let group_bounds = drag_frames.unwrap_or_else(|| active.group_bounds(zoom, &card_rect));
+        let group_bounds = active.group_bounds(zoom, |card| Rect::from_min_size(screen(card.point), card_size * zoom));
         active.paint_group_frames(&painter, &group_bounds, theme);
         let endpoint = |card: &Card| {
             collapsed
@@ -2306,7 +2354,7 @@ impl Grid {
                         Sense::CLICK | Sense::DRAG,
                     )
                     .on_hover_cursor(egui::CursorIcon::Grab)
-                    .on_hover_text_at_pointer("Drag into another app")
+                    .on_hover_text_at_pointer("Drag to move between groups or into another app")
                 });
             let handle_hovered = export.as_ref().is_some_and(egui::Response::hovered);
             let interaction = if let Some(export) = export {
@@ -2937,6 +2985,7 @@ impl eframe::App for Grid {
 
         self.details(ctx, content);
         self.notifications(ctx, content);
+        self.hidden_items_dialog(ctx);
         self.dialogs(ctx);
         self.conflict_dialog(ctx);
         self.rename_group_dialog(ctx);

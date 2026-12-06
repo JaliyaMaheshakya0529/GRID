@@ -250,12 +250,20 @@ fn reports_the_current_import_phase_until_the_worker_finishes() -> std::io::Resu
 }
 
 impl Grid {
+    pub(super) fn displayed_import(&self, project: &str) -> Option<&Job> {
+        self.imports.iter().filter(|job| job.project == project)
+            .min_by_key(|job| matches!(job.state.lock().unwrap().phase, Phase::Queued))
+    }
+
+    #[cfg(test)]
     pub(super) fn background_import(&self, project: &str) -> Option<(String, Option<f32>)> {
-        let job = self
-            .imports
-            .iter()
-            .filter(|job| job.project == project)
-            .min_by_key(|job| matches!(job.state.lock().unwrap().phase, Phase::Queued))?;
+        self.displayed_import(project).map(Job::progress)
+    }
+}
+
+impl Job {
+    pub(super) fn progress(&self) -> (String, Option<f32>) {
+        let job = self;
         let state = job.state.lock().unwrap();
         let (action, fraction) = match state.phase {
             Phase::Queued => ("Import queued", Some(0.)),
@@ -276,6 +284,6 @@ impl Grid {
                 state.completed, state.total, state.filename
             ),
         };
-        Some((label, fraction))
+        (label, fraction)
     }
 }

@@ -493,7 +493,7 @@ impl Grid {
                     if review.opening && ui.button("Organize new imports only").clicked() {
                         return Some(false);
                     }
-                    if ui.add(crate::design::danger(theme, "Close")).clicked() {
+                    if ui.add(crate::design::secondary("Close")).clicked() {
                         ui.close();
                     }
                     None

@@ -34,7 +34,22 @@ fn card_drag_transfers_membership_and_undo_restores_the_source() -> std::io::Res
         button: egui::PointerButton::Primary,
         modifiers: egui::Modifiers::NONE,
     };
-    let start = pos2(150., 215.);
+    let thumbnail = pos2(150., 215.);
+    let outside = pos2(395., 170.);
+    draw(&mut grid, vec![egui::Event::PointerMoved(thumbnail)]);
+    draw(&mut grid, vec![button(thumbnail, true)]);
+    draw(&mut grid, vec![egui::Event::PointerMoved(outside)]);
+    draw(&mut grid, vec![egui::Event::PointerMoved(outside + vec2(10., 0.))]);
+    let active = grid.active.as_ref().unwrap();
+    let frame_during_drag = active.group_bounds(1., |card| {
+        Rect::from_min_size(card.point.into(), CARD_SIZE)
+    })[0].frame;
+    assert!(frame_during_drag.right() > 310.);
+    draw(&mut grid, vec![button(outside + vec2(10., 0.), false)]);
+    assert!(grid.active.as_ref().unwrap().layout.folders[0].members.contains(&id));
+    grid.apply_history(false, &ctx);
+
+    let start = pos2(150., 271.);
     let target = pos2(540., 135.);
     draw(&mut grid, vec![egui::Event::PointerMoved(start)]);
     draw(&mut grid, vec![button(start, true)]);
@@ -66,6 +81,7 @@ pub(super) enum Action {
     Transfer(HashSet<u64>, Option<usize>),
     Delete(Deletion),
     DeleteSelection,
+    Hide(HashSet<u64>),
 }
 
 pub(super) fn menu(
@@ -112,11 +128,15 @@ pub(super) fn menu(
         .layout
         .folders
         .iter()
-        .any(|g| !ids.is_subset(&g.members))
+        .any(|g| !g.members.is_empty() && !ids.is_subset(&g.members))
     {
         egui::containers::menu::SubMenuButton::from_button(menu_row("Move to group…").right_text("⏵"))
             .ui(ui, |ui| {
-                if let Some(destination) = group_destinations(ui, active, ids) {
+                ui.set_width(180.);
+                let menu = egui::ScrollArea::vertical().max_height(240.)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| group_destinations(ui, active, ids));
+                if let Some(destination) = menu.inner {
                     action = Some(destination);
                 }
             });
@@ -130,8 +150,11 @@ pub(super) fn menu(
     {
         action = Some(Action::Transfer(ids.clone(), None));
     }
+    ui.separator();
+    if ui.add(menu_row(if single { "Hide item" } else { "Hide selected items" })).clicked() {
+        action = Some(Action::Hide(ids.clone()));
+    }
     if single && card.present {
-        ui.separator();
         if ui.add(menu_row(egui::RichText::new("Delete file").color(theme.danger))).clicked() {
             action = Some(Action::Delete(Deletion::new(DeleteTarget::Item {
                 project: active.project.clone(),
@@ -142,7 +165,6 @@ pub(super) fn menu(
     } else if !single && ids.iter().any(|id| active.by_id.get(id)
         .is_some_and(|&index| active.layout.cards[index].present))
     {
-        ui.separator();
         if ui.add(menu_row(egui::RichText::new("Delete selected files").color(theme.danger))).clicked() {
             action = Some(Action::DeleteSelection);
         }
@@ -162,23 +184,18 @@ pub(super) fn group_destinations(
     active: &Active,
     ids: &HashSet<u64>,
 ) -> Option<Action> {
-    ui.set_min_width(180.);
-    egui::ScrollArea::vertical()
-        .max_height(240.)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for (index, group) in active.layout.folders.iter().enumerate() {
-                if ids.is_subset(&group.members) {
-                    continue;
-                }
-                if ui.add_sized([ui.available_width(), 30.], menu_row(group.name.as_str())).on_hover_text(&group.name).clicked() {
-                    ui.close();
-                    return Some(Action::Transfer(ids.clone(), Some(index)));
-                }
-            }
-            None
-        })
-        .inner
+    for (index, group) in active.layout.folders.iter().enumerate() {
+        if group.members.is_empty() || ids.is_subset(&group.members) {
+            continue;
+        }
+        if ui.add_sized([ui.available_width(), 30.], menu_row(group.name.as_str()))
+            .on_hover_text(&group.name).clicked()
+        {
+            ui.close();
+            return Some(Action::Transfer(ids.clone(), Some(index)));
+        }
+    }
+    None
 }
 
 impl Grid {
@@ -206,6 +223,7 @@ impl Grid {
                 .as_mut()
                 .unwrap()
                 .transfer_cards(&ids, target, ctx),
+            Action::Hide(ids) => self.set_items_hidden(&ids, ctx),
             Action::Delete(delete) => self.deletion = Some(delete),
             Action::DeleteSelection => {
                 self.confirm_selected_files();
