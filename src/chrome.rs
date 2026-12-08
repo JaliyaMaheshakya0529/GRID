@@ -301,80 +301,53 @@ impl Grid {
                     egui::Color32::WHITE,
                 );
                 navigation.add_space(logo_slot.right() - nav.left());
-                if design::chrome_button(
-                    &mut navigation,
-                    theme,
-                    design::Icon::Back,
-                    "Previous project",
-                    false,
-                    !self.back_projects.is_empty(),
-                )
-                .clicked()
-                {
-                    self.navigate_projects(ctx, Direction::Back);
+                if design::chrome_button(&mut navigation, theme, design::Icon::Sidebar, "Toggle navigation", self.sidebar, true).clicked() {
+                    self.sidebar = !self.sidebar;
                 }
-                if design::chrome_button(
-                    &mut navigation,
-                    theme,
-                    design::Icon::Forward,
-                    "Next project",
-                    false,
-                    !self.forward_projects.is_empty(),
-                )
-                .clicked()
-                {
-                    self.navigate_projects(ctx, Direction::Forward);
-                }
-                navigation.add_space(10.0);
                 egui::MenuBar::new()
                     .style(design::menu_style)
                     .config(egui::containers::menu::MenuConfig::new().style(design::menu_style))
                     .ui(&mut navigation, |ui| {
-                        ui.set_min_height(34.0);
-                        let file = ui.menu_button("File", |ui| self.file_menu(ui));
-                        if self.keyboard_available(ctx)
-                            && ctx.input_mut(|i| {
-                                crate::keyboard::shortcut(i, egui::Modifiers::NONE, egui::Key::F10)
-                            })
-                        {
-                            file.response.request_focus();
+                        let project_name = self.active.as_ref().map(|a| a.project.name()).unwrap_or_else(|| "Projects".into());
+                        let available = ui.available_width();
+                        let galley = design::fit_line(ui.painter(), &project_name, design::display_font(14.), theme.text, (available * 0.22).clamp(75., 200.));
+                        let switcher = ui.menu_button(galley, |ui| {
+                            if ui.button("New project…").clicked() { ui.close(); self.begin_new_project(); }
+                            if ui.button("Open folder…").clicked() { ui.close(); self.open_project_folder(ctx); }
+                            ui.separator();
+                            for project in self.settings.projects.clone() {
+                                if ui.selectable_label(self.active.as_ref().is_some_and(|a| a.project.id == project.id), project.name()).clicked() {
+                                    ui.close(); self.select_saved_project(project, ctx);
+                                }
+                            }
+                            ui.separator();
+                            ui.menu_button("File", |ui| self.file_menu(ui));
+                            let edit = ui.menu_button("Edit", |ui| {
+                                if !self.edit_menu_open { self.edit_text_target = editor; }
+                                self.edit_menu(ui, self.edit_text_target);
+                            });
+                            self.edit_menu_open = edit.inner.is_some();
+                            ui.menu_button("View", |ui| self.view_menu(ui));
+                            if ui.button("Preferences…").clicked() { ui.close(); self.open_preferences(ctx); }
+                            if ui.button("Command palette…").clicked() { ui.close(); self.show_option_search(); }
+                        });
+                        if self.keyboard_available(ctx) && ctx.input_mut(|i| crate::keyboard::shortcut(i, egui::Modifiers::NONE, egui::Key::F10)) {
+                            switcher.response.request_focus();
                         }
-                        let edit = ui.menu_button("Edit", |ui| {
-                            if !self.edit_menu_open {
-                                self.edit_text_target = editor;
-                            }
-                            self.edit_menu(ui, self.edit_text_target);
+                        ui.separator();
+                        let active = self.active.is_some();
+                        ui.add_enabled_ui(active, |ui| {
+                            ui.selectable_value(&mut self.list, false, "Canvas");
+                            ui.selectable_value(&mut self.list, true, "Files");
                         });
-                        self.edit_menu_open = edit.inner.is_some();
-                        ui.menu_button("View", |ui| self.view_menu(ui));
-                        let help = ui.menu_button("Help", |ui| {
-                            if ui.button("Command palette    Ctrl+Shift+P").clicked() {
-                                ui.close();
-                                self.show_option_search();
-                            }
-                            ui.separator();
-                            if ui.button("Keyboard shortcuts").clicked() {
-                                ui.close();
-                                self.open_preferences(ctx);
-                            }
-                            ui.separator();
-                            ui.label("Find files   Ctrl+K");
-                            ui.label("Quick Preview   Space");
-                            ui.label("Group selected cards   Ctrl+G");
-                            ui.label("Box select   Left-drag on empty canvas");
-                            ui.label("Add to box selection   Ctrl+Shift+left-drag");
-                            ui.label("Pan   Two-finger scroll or middle-drag");
-                            ui.label("Zoom   Pinch or Ctrl+scroll");
-                            ui.label("Rename   F2");
-                            ui.label("Details   Alt+Enter");
-                            ui.label("Join or leave a group   Left-drag a card across its frame");
-                            ui.label("Move a group   Left-drag its header");
-                            ui.label("Connect files   Shift+right-drag");
-                            ui.label("Cut connections   Ctrl+right-drag");
-                            ui.label("Item actions   Right-click");
-                        });
+                        ui.separator();
+                        if ui.add_enabled(active, egui::Button::new("Search")).on_hover_text("Find a file (Ctrl+K)").clicked() {
+                            self.search = true; self.focus_search = true;
+                        }
+                        let import = ui.add_enabled(active, design::primary(theme, "Import"));
+                        if import.clicked() { self.pick_files_to_import(); }
                         let caption = Rect::from_min_max(
-                            pos2(help.response.rect.right() + 8.0, nav.top()),
+                            pos2(import.rect.right() + 8.0, nav.top()),
                             nav.max,
                         );
                         if caption.is_positive() {
@@ -389,19 +362,16 @@ impl Grid {
                             } else if drag.drag_started_by(egui::PointerButton::Primary) {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                             }
-                            let center = row.center();
-                            let half_width =
-                                (center.x - caption.left()).min(caption.right() - center.x) - 8.0;
-                            if half_width > 0.0
-                                && let Some(active) = &self.active
-                            {
+                            let center = caption.center();
+                            let half_width = caption.width() / 2. - 4.;
+                            if half_width > 0. && let Some(active) = &self.active {
                                 let import = self.displayed_import(&active.project.id);
                                 let stop = import.filter(|job| job.can_stop());
                                 let mut title = Rect::from_center_size(
                                     center,
                                     vec2((2.0 * half_width).min(340.0), caption.height()),
                                 );
-                                let mut label = active.project.name().to_string();
+                                let mut label = String::new();
                                 if let Some(job) = stop {
                                     let stop_width = 30.;
                                     title.max.x = title.right().max(title.left() + stop_width + 2.);
@@ -432,10 +402,10 @@ impl Grid {
                                     if let Some(fraction) = progress {
                                         bar.max.x = bar.min.x + width * fraction.clamp(0., 1.);
                                         if bar.is_positive() {
-                                            ui.painter().rect_filled(bar, 2, theme.accent);
+                                            ui.painter().rect_filled(bar, 2, theme.focus);
                                         }
                                     } else {
-                                        design::paint_activity_bar(ui, bar, theme.accent);
+                                        design::paint_activity_bar(ui, bar, theme.focus);
                                     }
                                 }
                                 let galley = design::fit_line(
@@ -509,7 +479,7 @@ impl Grid {
         if self.active.is_some() {
             if ui.button("Rearrange files on disk").clicked() {
                 ui.close();
-                self.review_organization(false);
+                self.review_organization();
             }
             if ui.button("Refresh files").clicked() {
                 self.refresh_project(&ctx);
@@ -550,8 +520,8 @@ impl Grid {
                 self.hidden_items_open = true;
                 ui.close();
             }
-            let can_tidy = self.active.as_ref().is_some_and(|a| !a.layout.cards.is_empty());
-            if ui.add_enabled(can_tidy, egui::Button::new("Clean up items")).clicked() {
+            let can_tidy = self.active.as_ref().is_some_and(|a| !a.layout.cards.is_empty() || !a.layout.folders.is_empty());
+            if ui.add_enabled(can_tidy, egui::Button::new("Clean up")).on_hover_text("Group loose files by type and arrange the canvas").clicked() {
                 self.tidy_canvas(ui.ctx());
                 ui.close();
             }
@@ -564,105 +534,8 @@ impl Grid {
 
     pub(super) fn sidebar(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
-        let mut projects_button = Rect::NOTHING;
-        let rail = egui::SidePanel::left("activity")
-            .resizable(false)
-            .show_separator_line(true)
-            .exact_width(theme.rail_width)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.panel)
-                    .inner_margin(Margin::symmetric(6, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    if design::chrome_button(
-                        ui,
-                        theme,
-                        design::Icon::Sidebar,
-                        "Toggle sidebar",
-                        self.sidebar,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.sidebar = !self.sidebar;
-                    }
-                    let projects = design::chrome_button(
-                        ui,
-                        theme,
-                        design::Icon::Folder,
-                        "Projects",
-                        self.sidebar && !self.list,
-                        true,
-                    );
-                    projects_button = projects.rect;
-                    if projects.hovered() && !self.sidebar {
-                        self.projects_hover = true;
-                    }
-                    if projects.clicked() {
-                        self.list = false;
-                        self.sidebar = true;
-                    }
-                    if design::chrome_button(
-                        ui,
-                        theme,
-                        design::Icon::File,
-                        "Project files",
-                        self.list && self.active.is_some(),
-                        self.active.is_some(),
-                    )
-                    .clicked()
-                    {
-                        self.list = true;
-                    }
-                });
-            });
-        if self.sidebar {
-            self.projects_hover = false;
-        }
-        let origin = rail.response.rect.right_top();
-        let max_width = (ctx.content_rect().width() - theme.rail_width - 340.0).clamp(210.0, 520.0);
-        let width = self
-            .sidebar_width
-            .unwrap_or(theme.sidebar_width)
-            .clamp(175.0, max_width);
-        let size = vec2(width, rail.response.rect.height());
-        let bounds = Rect::from_min_size(origin, size);
-        let bridge = Rect::from_min_max(
-            projects_button.min,
-            pos2(origin.x, projects_button.bottom()),
-        );
-        self.projects_hover &= ctx
-            .pointer_hover_pos()
-            .is_some_and(|p| bounds.contains(p) || bridge.contains(p));
-        let slide = design::ease(
-            ctx,
-            egui::Id::new("projects-hover-slide"),
-            self.projects_hover,
-        );
-        if slide > 0. && !self.sidebar {
-            let visible = Rect::from_min_size(origin, vec2(size.x * slide, size.y));
-            egui::Area::new(egui::Id::new("projects-hover"))
-                .fixed_pos(origin)
-                .movable(false)
-                .fade_in(false)
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    ui.set_min_size(visible.size());
-                    ui.set_clip_rect(visible.intersect(ui.clip_rect()));
-                    ui.painter().rect_filled(visible, 0, theme.panel);
-                    let full = bounds
-                        .translate(vec2(visible.width() - size.x, 0.))
-                        .shrink2(vec2(14., 10.));
-                    let mut contents = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(full)
-                            .layout(Layout::top_down(Align::Min)),
-                    );
-                    self.project_sidebar_contents(&mut contents);
-                });
-        }
+        let max_width = (ctx.content_rect().width() - 340.0).clamp(200.0, 450.0);
+        let width = self.sidebar_width.unwrap_or(theme.sidebar_width).clamp(175., max_width);
         let progress = design::ease(ctx, egui::Id::new("projects-sidebar-slide"), self.sidebar);
         if progress <= 0.0 {
             return;
@@ -700,7 +573,7 @@ impl Grid {
             }
             let panel = egui::SidePanel::left("projects-panel")
                 .resizable(true)
-                .show_separator_line(false)
+                .show_separator_line(true)
                 .default_width(width)
                 .width_range(range)
                 .frame(
@@ -743,7 +616,7 @@ impl Grid {
     fn project_sidebar_contents(&mut self, ui: &mut Ui) {
         let theme = self.theme;
         let ctx = ui.ctx().clone();
-        ui.label(design::heading(theme, "Projects", 27.0));
+        ui.label(design::heading(theme, "Workspace", 21.0));
         ui.add_space(13.0);
         let (row, new_project) =
             ui.allocate_exact_size(vec2(ui.available_width(), 35.0), Sense::click());
@@ -771,7 +644,17 @@ impl Grid {
             self.begin_new_project();
         }
         ui.add_space(16.0);
-        ui.label(RichText::new("Recents").strong().color(theme.muted));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Recent projects").strong().color(theme.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if design::chrome_button(ui, theme, design::Icon::Forward, "Next project", false, !self.forward_projects.is_empty()).clicked() {
+                    self.navigate_projects(&ctx, Direction::Forward);
+                }
+                if design::chrome_button(ui, theme, design::Icon::Back, "Previous project", false, !self.back_projects.is_empty()).clicked() {
+                    self.navigate_projects(&ctx, Direction::Back);
+                }
+            });
+        });
         if self.settings.projects.len() >= 8 || !self.project_query.is_empty() {
             design::text_field(ui, theme, &mut self.project_query, "Filter projects");
         }
@@ -976,7 +859,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn title_bar_centers_project_name_at_different_window_widths() -> std::io::Result<()> {
+    fn project_switcher_stays_before_view_controls_at_supported_widths() -> std::io::Result<()> {
         let directory = tempfile::tempdir()?;
         let ctx = egui::Context::default();
         let project = directory.path().join("Example project");
@@ -1009,7 +892,7 @@ mod tests {
                 })
                 .expect("the title bar displays the active project name");
             let title_center = title.pos + title.galley.size() / 2.0;
-            assert!(title_center.distance(pos2(width / 2.0, TITLE_BAR_HEIGHT / 2.0)) < 1.0);
+            assert!(title_center.x < width / 2.0 && (title_center.y - TITLE_BAR_HEIGHT / 2.).abs() < 4.);
         }
         Ok(())
     }

@@ -186,10 +186,16 @@ struct Active {
     arrivals: HashMap<u64, Instant>,
     camera: Option<CameraTransition>,
     rename_group: Option<(usize, String, bool)>,
+    inspected_group: Option<(usize, String)>,
     middle_pan: bool,
     marquee: Option<(Pos2, bool)>,
     history: canvas_history::History,
     card_drag: Option<HashSet<u64>>,
+    drag_widget: Option<egui::Id>,
+    drag_paused: bool,
+    click_to_drop: bool,
+    drag_cursor: Option<Pos2>,
+    empty_drag_start: Option<(usize, [f32; 2])>,
     move_start: Option<HashMap<u64, [f32; 2]>>,
 }
 
@@ -204,7 +210,7 @@ impl Active {
         for group in &mut layout.folders {
             group.members.retain(|id| grouped.insert(*id));
         }
-        layout.folders.retain(|group| !group.members.is_empty() || layout.visibility.keeps_group(group.hidden_key));
+        layout.folders.retain(|group| group.anchor.is_some() || !group.members.is_empty() || layout.visibility.keeps_group(group.hidden_key));
         for card in &mut layout.cards {
             card.search_text = Card::search_key(&card.path);
         }
@@ -239,10 +245,16 @@ impl Active {
             arrivals: HashMap::new(),
             camera: None,
             rename_group: None,
+            inspected_group: None,
             middle_pan: false,
             marquee: None,
             history: Default::default(),
             card_drag: None,
+            drag_widget: None,
+            drag_paused: false,
+            click_to_drop: false,
+            drag_cursor: None,
+            empty_drag_start: None,
             move_start: None,
         };
         active.reindex();
@@ -279,12 +291,29 @@ impl Active {
         }
     }
 
+    fn inspected_group_index(&self) -> Option<usize> {
+        let (index, name) = self.inspected_group.as_ref()?;
+        self.layout
+            .folders
+            .get(*index)
+            .filter(|g| &g.name == name)
+            .map(|_| *index)
+    }
+
+    fn inspect_group(&mut self, index: usize) {
+        self.clear_selection();
+        self.inspected_group = Some((index, self.layout.folders[index].name.clone()));
+        self.inspector.open();
+    }
+
     fn clear_selection(&mut self) {
+        self.inspected_group = None;
         self.selected = None;
         self.selection.clear();
     }
 
     fn select(&mut self, id: u64, toggle: bool) {
+        self.inspected_group = None;
         if !toggle {
             self.clear_selection();
         }
@@ -460,6 +489,8 @@ struct ExportDrag {
     press: Pos2,
     grab_offset: Vec2,
     moved: bool,
+    paused: bool,
+    click_to_drop: bool,
 }
 
 fn export_handle(bounds: Rect, canvas: Rect, zoom: f32, titles_only: bool) -> Rect {
@@ -514,6 +545,8 @@ struct Grid {
     logo: egui::TextureHandle,
     preferences: Option<preferences::Preferences>,
     ai_runtime: grid_ai_runtime::Runtime,
+    rename_batch: Option<grid_ai::Batch>,
+    rename_undo: HashMap<String, Vec<Vec<grid_ai::UndoRename>>>,
     ai_review: Option<grid_ai::Review>,
     rename_drafts: std::collections::BTreeMap<u64, grid_ai::Review>,
     settings: Settings,
@@ -523,7 +556,6 @@ struct Grid {
     pending_transition: Option<project_recovery::Transition>,
     relink: Option<project_recovery::Relink>,
     sidebar: bool,
-    projects_hover: bool,
     cutter: connections::Cutter,
     preview_editor: Option<quick_preview::Editor>,
     preview_loading: Option<(PathBuf, Instant)>,
@@ -605,7 +637,7 @@ impl Grid {
         }
         settings.migrate_projects();
         settings.version = PROJECT_FILE_VERSION;
-        let theme = Theme::new(settings.appearance);
+        let theme = Theme::new(settings.appearance).with_accent(settings.accent);
         design::apply(theme, ctx);
         let icon = design::app_icon(theme);
         let logo = ctx.load_texture(
@@ -624,6 +656,8 @@ impl Grid {
             preferences: None,
             ai_runtime: Default::default(),
             ai_review: None,
+            rename_batch: None,
+            rename_undo: HashMap::new(),
             rename_drafts: Default::default(),
             settings,
             active: None,
@@ -632,7 +666,6 @@ impl Grid {
             pending_transition: None,
             relink: None,
             sidebar: true,
-            projects_hover: false,
             cutter: Default::default(),
             preview_editor: None,
             preview_loading: None,
@@ -689,7 +722,7 @@ impl Grid {
 
     fn set_appearance(&mut self, mode: theme::Mode, ctx: &egui::Context) {
         self.settings.appearance = mode;
-        self.theme = Theme::new(mode);
+        self.theme = Theme::new(mode).with_accent(self.settings.accent);
         design::apply(self.theme, ctx);
         let icon = design::app_icon(self.theme);
         self.logo
@@ -740,6 +773,7 @@ impl Grid {
             return;
         }
         self.promote_active_project();
+        self.rename_batch = None;
         if let Some(mut active) = self.active.take() {
             active.finish_move();
             self.project_histories.insert(active.project.id, active.history);
@@ -811,7 +845,7 @@ impl Grid {
     }
 
     fn add_project(&mut self, root: PathBuf, managed: bool, ctx: &egui::Context) {
-        self.request_transition(project_recovery::Transition::Open(root, managed, false), ctx);
+        self.request_transition(project_recovery::Transition::Open(root, managed), ctx);
     }
 
     fn register_project(&mut self, root: PathBuf, managed: bool) -> Project {
@@ -859,7 +893,7 @@ impl Grid {
         let visibility = active.layout.visibility.clone();
         let paste_visibility = copy.then(|| visibility.clone());
         let repaint = ctx.clone();
-        let ai = self.settings.auto_rename_imports.then(|| self.ai_runtime.prepare());
+        let ai = self.settings.auto_rename_imports.then(|| self.ai_runtime.client());
         let group_imports = !self.settings.disable_import_groups;
         let first_new_id = active.layout.next_id;
         let (sender, receiver) = mpsc::channel();
@@ -896,7 +930,7 @@ impl Grid {
                         journal_failed = true;
                         return (path, Err(error));
                     }
-                    let preview = if ai.is_some() && path.is_file() {
+                    let preview = if ai.is_some() && ai_error.is_none() && path.is_file() && matches!(storage::category(&path), "Images" | "Design") {
                         preview::render(&path, 384, 384)
                     } else { None };
                     if let Some(image) = &preview {
@@ -927,15 +961,14 @@ impl Grid {
                             let root = project.root.canonicalize()?;
                             let src = path.canonicalize()?;
                             let relative = src.strip_prefix(&root).ok();
+                            if !moving && relative.is_none()
+                                && let Some(restored) = storage::restore_legacy_import(&root, project.managed, &src, &visibility, copy_progress)? {
+                                return Ok(restored);
+                            }
                             let dest = if relative.is_some() {
                                 src.clone()
                             } else {
-                                let base = if project.managed {
-                                    root.clone()
-                                } else {
-                                    root.join("Imports")
-                                };
-                                base.join(storage::category(&src)).join(
+                                root.join(
                                     src.file_name()
                                         .ok_or_else(|| std::io::Error::other("Missing name"))?,
                                 )
@@ -1295,7 +1328,7 @@ impl Grid {
             .set_title("Open an existing project folder")
             .pick_folder()
         {
-            self.request_transition(project_recovery::Transition::Open(root, false, true), ctx);
+            self.request_transition(project_recovery::Transition::Open(root, false), ctx);
             true
         } else {
             false
@@ -1471,6 +1504,14 @@ impl Grid {
         let mut selected = None;
         let mut open = None;
         let mut file_action = None;
+        let columns = !focus && ui.available_width() >= 400.;
+        if columns {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
+            for (offset, label) in [(42., "Name"), (r.width()*0.55, "Type"), (r.width()*0.72, "Location")] {
+                ui.painter().text(r.left_center() + vec2(offset, 0.), egui::Align2::LEFT_CENTER, label, design::display_font(12.), theme.muted);
+            }
+            ui.separator();
+        }
         egui::ScrollArea::vertical()
             .id_salt(if focus { "search_rows" } else { "file_rows" })
             .max_height(if focus { 285.0 } else { f32::INFINITY })
@@ -1509,7 +1550,7 @@ impl Grid {
                         hit.id.with("hover"),
                         hit.hovered() || active.selection.contains(&card.id),
                     );
-                    painter.rect_filled(row, 7, theme.card.gamma_multiply(highlight));
+                    painter.rect_filled(row, 5, if active.selection.contains(&card.id) { theme.selection } else { theme.hover.gamma_multiply(highlight) });
                     if !focus {
                         design::context_menu(&hit, |ui| {
                             file_action = workspace::menu(ui, theme, active, card.id);
@@ -1527,6 +1568,8 @@ impl Grid {
                     let fade = design::ease(ui.ctx(), hit.id.with("preview"), tex.is_some());
                     if let Some(t) = &tex {
                         preview::paint(painter, symbol, t, fade, highlight);
+                    } else if let Some(icon) = self.app_accents.icon(ui.ctx(), &storage::extension(&card.path)) {
+                        painter.image(icon.id(), symbol.shrink(4.), Rect::from_min_max(Pos2::ZERO, pos2(1.,1.)), Color32::WHITE);
                     } else {
                         design::file_symbol(painter, symbol.center(), 16., tint);
                     }
@@ -1536,7 +1579,7 @@ impl Grid {
                         &card.name(),
                         design::display_font(13.5),
                         theme.text,
-                        width,
+                        if columns { (row.width()*0.55-52.).max(8.) } else { width },
                     );
                     let path = card
                         .path
@@ -1554,10 +1597,18 @@ impl Grid {
                         &path,
                         egui::FontId::proportional(11.0),
                         theme.muted,
-                        width,
+                        if columns {row.width()*0.28-8.} else {width},
                     );
-                    painter.galley(row.left_top() + vec2(42.0, 4.0), name, theme.text);
-                    painter.galley(row.left_top() + vec2(42.0, 24.0), parent, theme.muted);
+                    if columns {
+                        painter.galley(row.left_center() + vec2(42., -name.size().y/2.), name, theme.text);
+                        let ext = storage::extension(&card.path);
+                        let kind = design::fit_line(painter, if ext.is_empty() {"File"} else {&ext}, egui::FontId::proportional(13.), theme.muted, row.width()*0.17-8.);
+                        painter.galley(row.left_center() + vec2(row.width()*0.55, -kind.size().y/2.), kind, theme.muted);
+                        painter.galley(row.left_center() + vec2(row.width()*0.72, -parent.size().y/2.), parent, theme.muted);
+                    } else {
+                        painter.galley(row.left_top() + vec2(42.0, 4.0), name, theme.text);
+                        painter.galley(row.left_top() + vec2(42.0, 24.0), parent, theme.muted);
+                    }
                     if !focus
                         && (hit.double_clicked() || keyboard::enter(&hit))
                         && card.present
@@ -1621,10 +1672,10 @@ impl Grid {
                     .is_none_or(|layer| layer == ui.layer_id())
         };
         let mut working_view = rect;
-        if active.selected().is_some() && !active.inspector.hidden {
+        if (active.selected().is_some() || active.inspected_group_index().is_some()) && !active.inspector.hidden {
             working_view.max.x -= inspector::width(rect) + 2.0 * inspector::GUTTER;
         }
-        let inspector_bounds = inspector::input_bounds(ctx, rect, active.selected().is_some() && !active.inspector.hidden);
+        let inspector_bounds = inspector::input_bounds(ctx, rect, (active.selected().is_some() || active.inspected_group_index().is_some()) && !active.inspector.hidden);
         let interactive_canvas = |point| {
             !inspector_bounds.is_some_and(|bounds| bounds.contains(point)) && unobstructed(point)
         };
@@ -1663,12 +1714,13 @@ impl Grid {
         self.canvas_wire_button = wire_button && secondary_down;
         let additive_box = drag_modifiers.matches_exact(egui::Modifiers::CTRL | egui::Modifiers::SHIFT);
         let reserved_drag = wire_button || additive_box;
-        if background.clicked() && canvas_input && !reserved_drag {
+        if background.clicked() && canvas_input && !reserved_drag && active.move_start.is_none() {
             active.clear_selection();
         }
         let mut titles_only = self.settings.canvas_titles_only;
         let mut scale = 1.0;
         let mut fit = false;
+        let mut clean_up = false;
         if canvas_shortcuts {
             ctx.input_mut(|i| {
                 if [egui::Modifiers::NONE, egui::Modifiers::SHIFT, egui::Modifiers::CTRL, egui::Modifiers::CTRL | egui::Modifiers::SHIFT]
@@ -1699,6 +1751,11 @@ impl Grid {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.spacing_mut().interact_size.y = 28.0;
+                            let can_clean = !active.layout.cards.is_empty() || !active.layout.folders.is_empty();
+                            clean_up = ui.add_enabled(can_clean, egui::Button::new("Clean up"))
+                                .on_hover_text("Group loose files by type and arrange the canvas")
+                                .clicked();
+                            ui.separator();
                             if ui.button("−").on_hover_text("Zoom out").clicked() {
                                 scale = 0.8;
                             }
@@ -1761,7 +1818,7 @@ impl Grid {
         let card_bounds =
             |card: &Card| Rect::from_min_size(pos2(card.point[0], card.point[1]), card_size);
         let bounds = match fit_target {
-            Some(CanvasFit::Group(index)) => active.group_bounds(1., card_bounds).get(index)
+            Some(CanvasFit::Group(index)) => active.group_bounds(1., Pos2::ZERO, card_bounds).get(index)
                 .map_or(Rect::NOTHING, |group| group.frame),
             Some(CanvasFit::Selection) => active.selection.iter()
                 .filter_map(|id| active.by_id.get(id))
@@ -1770,7 +1827,7 @@ impl Grid {
             Some(CanvasFit::Project) => active.layout.cards.iter()
                 .filter(|card| !collapsed.contains_key(&card.id))
                 .map(card_bounds)
-                .chain(active.group_bounds(1., card_bounds).into_iter().map(|group| group.frame))
+                .chain(active.group_bounds(1., Pos2::ZERO, card_bounds).into_iter().map(|group| group.frame))
                 .fold(Rect::NOTHING, Rect::union),
             None => Rect::NOTHING,
         };
@@ -1884,7 +1941,7 @@ impl Grid {
             && self.new_project.is_none()
             && self.option_search.is_none()
             && !self.search;
-        if can_export && self.export_drag.is_none() && zoom >= 0.46 {
+        if can_export && self.export_drag.is_none() && active.move_start.is_none() && zoom >= 0.46 {
             if let Some(press) = press.filter(|&point| unobstructed(point)) {
                 let hit = active
                     .layout
@@ -1906,6 +1963,8 @@ impl Grid {
                             press,
                             grab_offset: press - bounds.min,
                             moved: false,
+                            paused: false,
+                            click_to_drop: false,
                         });
                         if !titles_only {
                             self.thumbnails.visible(
@@ -1919,16 +1978,37 @@ impl Grid {
         }
         let export_in_progress = self.export_drag.is_some();
         let mut export_preview = None;
-        if let Some(mut drag) = self.export_drag.take() {
+        let focused = ctx.input(|i| i.focused);
+        if !focused && let Some(drag) = &mut self.export_drag {
+            drag.paused = true;
+            if drag.moved
+                && primary_button_down()
+                && let Some(&index) = active.by_id.get(&drag.card)
+            {
+                self.export_handoff = Some((
+                    active.project.root.join(&active.layout.cards[index].path),
+                    ctx.cumulative_frame_nr(),
+                ));
+                self.export_drag = None;
+            }
+            ctx.request_repaint_after(Duration::from_millis(40));
+        } else if let Some(mut drag) = self.export_drag.take() {
             let cancelled = !can_export || ctx.input(|input| input.key_pressed(egui::Key::Escape));
             if !cancelled {
+                if drag.paused {
+                    drag.click_to_drop = !primary_button_down() && !primary_down;
+                    drag.paused = false;
+                }
+                let release = if drag.click_to_drop { press } else { release };
                 let cursor = release
                     .or_else(|| native_cursor(frame, ctx.pixels_per_point()))
                     .or_else(|| ctx.pointer_hover_pos());
                 if let Some((&index, cursor)) = active.by_id.get(&drag.card).zip(cursor) {
                     let native_held = release.is_none() && primary_button_down();
                     let held = release.is_none()
-                        && (native_held || ctx.input(|input| input.pointer.primary_down()));
+                        && (drag.click_to_drop
+                            || native_held
+                            || ctx.input(|input| input.pointer.primary_down()));
                     let card = &mut active.layout.cards[index];
                     drag.moved |= cursor.distance(drag.press) > 4.0;
                     if card.present {
@@ -1961,10 +2041,15 @@ impl Grid {
                                         HashSet::from([drag.card])
                                     };
                                     let start = active.move_start.as_ref().unwrap();
-                                    let frames = active.group_bounds(zoom, |card| {
-                                        Rect::from_min_size(screen(*start.get(&card.id).unwrap_or(&card.point)), card_size * zoom)
+                                    let frames = active.group_bounds(zoom, origin, |card| {
+                                        Rect::from_min_size(
+                                            screen(*start.get(&card.id).unwrap_or(&card.point)),
+                                            card_size * zoom,
+                                        )
                                     });
-                                    let target = frames.iter().position(|bounds| bounds.frame.contains(cursor));
+                                    let target = frames
+                                        .iter()
+                                        .position(|bounds| bounds.frame.contains(cursor));
                                     active.transfer_cards(&ids, target, ctx);
                                     collapsed = active.collapsed_groups();
                                     active.mark_edited(ctx);
@@ -1983,16 +2068,39 @@ impl Grid {
                 }
             }
         }
-        if !reserved_drag {
-            active.move_dragged_group(ui, zoom);
+        let first_pass = ctx.current_pass_index() == 0;
+        let resumed = focused && active.drag_paused;
+        if !focused && active.move_start.is_some() {
+            active.drag_paused = true;
         }
-        // Move the model before painting cards or wires so they share the same frame.
-        if let Some(dragged) = ctx
-            .dragged_id()
-            .filter(|_| !reserved_drag && !export_in_progress && ctx.current_pass_index() == 0)
+        if resumed {
+            active.drag_paused = false;
+            active.click_to_drop = !primary_down && !primary_button_down();
+        }
+        let holding = primary_down
+            || active.click_to_drop
+            || active.drag_widget.is_some() && primary_release.is_none() && primary_button_down();
+        let drop_release = if active.click_to_drop {
+            press
+        } else {
+            primary_release
+        };
+        let current_cursor = ctx.pointer_latest_pos();
+        let mut delta = ctx.input(|i| i.pointer.delta());
+        if active.drag_widget.is_some() {
+            delta = current_cursor
+                .zip(active.drag_cursor)
+                .map_or(Vec2::ZERO, |(p, last)| p - last);
+        }
+        if focused
+            && first_pass
+            && let Some(dragged) = active
+                .drag_widget
+                .or_else(|| ctx.dragged_id())
+                .filter(|_| !reserved_drag && !export_in_progress)
         {
-            let delta = ctx.input(|input| input.pointer.delta());
-            if delta != Vec2::ZERO && ctx.input(|input| input.pointer.primary_down()) {
+            if holding && delta != Vec2::ZERO {
+                active.move_dragged_group(ui, dragged, delta / zoom);
                 if let Some(card) = active
                     .layout
                     .cards
@@ -2004,47 +2112,80 @@ impl Grid {
                     if active.card_drag.is_none() {
                         active.card_drag = Some(if active.selection.contains(&id) {
                             active.selection.clone()
-                        } else { HashSet::from([id]) });
+                        } else {
+                            HashSet::from([id])
+                        });
                     }
+                    active.drag_widget = Some(dragged);
                     active.translate_cards(id, delta / zoom);
                     active.camera = None;
                     active.mark_edited(ctx);
                 }
             }
         }
+        if focused && first_pass && active.drag_widget.is_some() && current_cursor.is_some() {
+            active.drag_cursor = current_cursor;
+        }
         let mut drop_hint = None;
-        if active.move_start.is_some() && (!ctx.input(|i| i.focused) || ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+        if active.move_start.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             active.cancel_move(ctx);
+        } else if !focused && active.move_start.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(60));
         } else if let Some(ids) = &active.card_drag {
             let start = active.move_start.as_ref().unwrap();
-            let frames = active.group_bounds(zoom, |card| {
-                Rect::from_min_size(screen(*start.get(&card.id).unwrap_or(&card.point)), card_size * zoom)
+            let frames = active.group_bounds(zoom, origin, |card| {
+                Rect::from_min_size(
+                    screen(*start.get(&card.id).unwrap_or(&card.point)),
+                    card_size * zoom,
+                )
             });
-            let pointer = primary_release.or_else(|| ctx.pointer_latest_pos())
+            let pointer = drop_release
+                .or_else(|| ctx.pointer_latest_pos())
                 .filter(|&p| interactive_canvas(p));
-            let target = pointer.and_then(|p| frames.iter().position(|bounds| bounds.frame.contains(p)));
-            let keeps_membership = active.layout.folders.iter().any(|group| !ids.is_disjoint(&group.members));
-            if primary_down {
-                if let Some(pointer) = pointer.filter(|_| !keeps_membership) {
+            let target =
+                pointer.and_then(|p| frames.iter().position(|bounds| bounds.frame.contains(p)));
+            let keeps_membership = active
+                .layout
+                .folders
+                .iter()
+                .any(|group| !ids.is_disjoint(&group.members));
+            if holding && drop_release.is_none() {
+                if let Some(pointer) = pointer {
                     let groups = &active.layout.folders;
                     let message = if let Some(index) = target {
-                        (!ids.is_subset(&groups[index].members)).then(|| format!("Add to {}", groups[index].name))
+                        (!ids.is_subset(&groups[index].members))
+                            .then(|| format!("Add to {}", groups[index].name))
                     } else {
-                        let mut sources = groups.iter().filter(|group| !ids.is_disjoint(&group.members));
-                        sources.next().map(|first| if sources.next().is_some() {
-                            "Remove from groups".to_owned()
-                        } else { format!("Remove from {}", first.name) })
+                        let mut sources = groups
+                            .iter()
+                            .filter(|group| !ids.is_disjoint(&group.members));
+                        sources.next().map(|first| {
+                            if sources.next().is_some() {
+                                "Remove from groups".to_owned()
+                            } else {
+                                format!("Remove from {}", first.name)
+                            }
+                        })
                     };
+                    let message = message
+                        .filter(|_| target.is_some() || !keeps_membership)
+                        .or_else(|| {
+                            active
+                                .click_to_drop
+                                .then(|| "Click to drop · Esc to cancel".to_owned())
+                        });
                     drop_hint = message.map(|label| (pointer, target, label));
                 }
-            } else if primary_release.is_some() && pointer.is_some() {
+            } else if drop_release.is_some() && pointer.is_some() {
                 let ids = ids.clone();
-                let delta = ctx.input(|i| i.pointer.delta()) / zoom;
+                let delta = if holding { Vec2::ZERO } else { delta / zoom };
                 for id in &ids {
-                    let card = &mut active.layout.cards[active.by_id[id]];
-                    card.point = (Vec2::from(card.point) + delta).into();
+                    if let Some(&index) = active.by_id.get(id) {
+                        let card = &mut active.layout.cards[index];
+                        card.point = (Vec2::from(card.point) + delta).into();
+                    }
                 }
-                if keeps_membership {
+                if keeps_membership && target.is_none() {
                     active.finish_move();
                 } else {
                     active.transfer_cards(&ids, target, ctx);
@@ -2054,7 +2195,7 @@ impl Grid {
             } else {
                 active.cancel_move(ctx);
             }
-        } else if !primary_down {
+        } else if !holding || drop_release.is_some() {
             active.finish_move();
         }
         let group_offset = export_preview.and_then(|(id, pos)| {
@@ -2082,7 +2223,7 @@ impl Grid {
         };
         let focused_widget = ctx.memory(|m| m.focused());
         let primary = egui::PointerButton::Primary;
-        if !canvas_input || manual_pan || wire_button {
+        if !canvas_input || manual_pan || wire_button || active.drag_widget.is_some() {
             active.marquee = None;
         } else if background.drag_started_by(primary) {
             active.marquee = ctx.input(|input| {
@@ -2181,7 +2322,7 @@ impl Grid {
                 false
             };
         design::canvas_background(theme, &painter, rect, pan, zoom);
-        let group_bounds = active.group_bounds(zoom, |card| Rect::from_min_size(screen(card.point), card_size * zoom));
+        let group_bounds = active.group_bounds(zoom, origin, |card| Rect::from_min_size(screen(card.point), card_size * zoom));
         active.paint_group_frames(&painter, &group_bounds, theme);
         let endpoint = |card: &Card| {
             collapsed
@@ -2230,7 +2371,7 @@ impl Grid {
                 .selected
                 .is_some_and(|id| id == wire.from || id == wire.to);
             let color = if highlighted {
-                theme.accent
+                theme.focus
             } else {
                 theme.wire
             };
@@ -2250,7 +2391,7 @@ impl Grid {
                     &painter,
                     wire.label.trim(),
                     egui::FontId::proportional(12.0),
-                    theme.accent,
+                    theme.focus,
                     154.0,
                 );
                 let label =
@@ -2262,7 +2403,7 @@ impl Grid {
                     Stroke::new(1.0_f32, theme.border),
                     egui::StrokeKind::Inside,
                 );
-                painter.galley(label.center() - galley.size() / 2.0, galley, theme.accent);
+                painter.galley(label.center() - galley.size() / 2.0, galley, theme.focus);
             }
         }
 
@@ -2305,7 +2446,7 @@ impl Grid {
                     [p, x, mid, tip],
                     false,
                     Color32::TRANSPARENT,
-                    Stroke::new(1.6_f32, theme.accent.gamma_multiply(1. - t)),
+                    Stroke::new(1.6_f32, theme.focus.gamma_multiply(1. - t)),
                 ));
             }
             ctx.request_repaint();
@@ -2327,7 +2468,7 @@ impl Grid {
                         connections::curve(from, end),
                         false,
                         Color32::TRANSPARENT,
-                        Stroke::new(2.0_f32, theme.accent),
+                        Stroke::new(2.0_f32, theme.focus),
                     ));
                 }
             }
@@ -2439,7 +2580,8 @@ impl Grid {
             {
                 open = Some(path.clone());
             }
-            let moving_card = exporting || response.dragged_by(egui::PointerButton::Primary);
+            let moving_card = exporting || response.dragged_by(egui::PointerButton::Primary)
+                || active.card_drag.as_ref().is_some_and(|ids| ids.contains(&card.id));
             let tint = if card.present {
                 if interaction.hovered() {
                     self.hovered_file = Some(card.id);
@@ -2460,19 +2602,19 @@ impl Grid {
             let dragging = design::ease(ctx, response.id.with("dragging"), moving_card);
             let border = theme
                 .border
-                .lerp_to_gamma(tint, 0.38 + 0.20 * hover)
-                .lerp_to_gamma(theme.accent, selection);
-            let lift = hover * 1.5 + dragging * 3.0;
+                .lerp_to_gamma(theme.muted, 0.22 * hover)
+                .lerp_to_gamma(theme.focus, selection);
+            let lift = dragging * 3.0;
             painter.rect_filled(
                 card_rect.translate(vec2(0.0, 3.0 + lift)),
                 10,
-                Color32::from_black_alpha(55),
+                Color32::from_black_alpha(18),
             );
             let highlight = theme.card.lerp_to_gamma(theme.card_hover, hover);
             painter.rect_filled(card_rect, (10. * zoom).clamp(2., 10.), highlight);
             if titles_only {
                 let padding = 10.0 * zoom;
-                let show_handle = card.present && can_draw_detail;
+                let show_handle = card.present && can_draw_detail && (selected || response.has_focus() || response.hovered() || handle_hovered);
                 let title = design::fit_line(
                     &painter,
                     &card.name(),
@@ -2495,7 +2637,7 @@ impl Grid {
                         handle.center(),
                         14.0 * zoom,
                         if handle_hovered {
-                            theme.accent
+                            theme.focus
                         } else {
                             theme.muted
                         },
@@ -2592,41 +2734,9 @@ impl Grid {
                 );
                 continue;
             }
-            let ext = storage::extension(&card.path);
-            if card.present {
-                if let Some(icon) = self.app_accents.icon(ctx, &ext) {
-                    let icon_rect = Rect::from_min_size(
-                        preview.min + vec2(4., 4.) * zoom,
-                        Vec2::splat(20. * zoom),
-                    );
-                    painter.image(
-                        icon.id(),
-                        icon_rect,
-                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                        Color32::WHITE,
-                    );
-                }
+            if !card.present {
+                painter.text(preview.left_top() + vec2(6., 4.) * zoom, egui::Align2::LEFT_TOP, "Missing", design::display_font((12. * zoom).max(8.)), theme.danger);
             }
-            let badge = if !card.present {
-                "Missing".to_owned()
-            } else if ext.is_empty() {
-                "File".to_owned()
-            } else {
-                ext.to_uppercase()
-            };
-            let chip = design::fit_line(
-                &painter,
-                &badge,
-                design::display_font((10.0 * zoom).max(6.0)),
-                tint,
-                60.0 * zoom,
-            );
-            let chip_rect = Rect::from_min_size(
-                preview.right_top() + vec2(-17.0, 5.0) * zoom - vec2(chip.size().x, 0.),
-                chip.size() + vec2(12.0, 5.0) * zoom,
-            );
-            painter.rect_filled(chip_rect, 4, theme.card_label);
-            painter.galley(chip_rect.center() - chip.size() / 2.0, chip, tint);
             painter.line_segment(
                 [footer.left_top(), footer.right_top()],
                 Stroke::new(1.0_f32, theme.border),
@@ -2636,7 +2746,7 @@ impl Grid {
                 &card.name(),
                 design::display_font((13.5 * zoom).max(8.0)),
                 theme.text,
-                footer.width() - 20.0 * zoom - if card.present { handle.width() } else { 0.0 },
+                footer.width() - 20.0 * zoom - if selected || response.has_focus() || handle_hovered { handle.width() } else { 0.0 },
             );
             painter.galley(
                 pos2(
@@ -2646,7 +2756,7 @@ impl Grid {
                 title,
                 theme.text,
             );
-            if card.present {
+            if card.present && (selected || response.has_focus() || response.hovered() || handle_hovered) {
                 if handle_hovered {
                     painter.rect_filled(handle.shrink(4.0 * zoom), 5, theme.border);
                 }
@@ -2655,7 +2765,7 @@ impl Grid {
                     handle.center(),
                     14.0 * zoom,
                     if handle_hovered {
-                        theme.accent
+                        theme.focus
                     } else {
                         theme.muted
                     },
@@ -2695,7 +2805,7 @@ impl Grid {
         active.canvas_group_controls(ui, &painter, &group_bounds, zoom, theme, reserved_drag, wire_button);
         if let Some((pointer, target, label)) = drop_hint {
             if let Some(index) = target {
-                painter.rect_stroke(group_bounds[index].frame, 9, Stroke::new(2.0_f32, theme.accent), egui::StrokeKind::Inside);
+                painter.rect_stroke(group_bounds[index].frame, 9, Stroke::new(2.0_f32, theme.focus), egui::StrokeKind::Inside);
             }
             let galley = design::fit_line(&painter, &label, egui::FontId::proportional(13.), theme.accent_text, rect.width().min(260.) - 20.);
             let size = galley.size() + vec2(16., 10.);
@@ -2707,8 +2817,8 @@ impl Grid {
             painter.rect(
                 bounds,
                 3,
-                theme.accent.gamma_multiply(0.12),
-                Stroke::new(1.0_f32, theme.accent),
+                theme.focus.gamma_multiply(0.12),
+                Stroke::new(1.0_f32, theme.focus),
                 egui::StrokeKind::Inside,
             );
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -2723,7 +2833,53 @@ impl Grid {
         if !primary_down {
             self.canvas_drag_modifiers = None;
         }
-        let import_clicked = active.layout.cards.is_empty()
+        let menu_anchor = background.id.with("group-position");
+        let on_group = background
+            .interact_pointer_pos()
+            .is_some_and(|p| group_bounds.iter().any(|g| g.frame.contains(p)));
+        if !reserved_drag && !(background.secondary_clicked() && on_group) {
+            if background.secondary_clicked()
+                && let Some(p) = background.interact_pointer_pos()
+            {
+                ctx.data_mut(|data| data.insert_temp(menu_anchor, (p - origin) / zoom));
+            }
+            design::context_menu(&background, |ui| {
+                if ui
+                    .add_enabled(
+                        !active.layout.cards.is_empty() || !active.layout.folders.is_empty(),
+                        egui::Button::new("Clean up"),
+                    )
+                    .clicked()
+                {
+                    clean_up = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        !active.selection.is_empty(),
+                        egui::Button::new("Add group from selection"),
+                    )
+                    .clicked()
+                {
+                    active.group_selection(ctx, None);
+                    ui.close();
+                }
+                if ui.button("Add empty virtual group").clicked() {
+                    let point = ctx
+                        .data(|d| d.get_temp::<Vec2>(menu_anchor))
+                        .unwrap_or((rect.center() - origin) / zoom);
+                    active.add_empty_group(point.into(), ctx);
+                    active.inspect_group(active.layout.folders.len() - 1);
+                    ui.close();
+                }
+            });
+        }
+        if clean_up {
+            self.tidy_canvas(ctx);
+            return;
+        }
+        let import_clicked = active.layout.cards.is_empty() && !active.layout.folders.iter().any(|group| group.anchor.is_some())
             && design::empty_canvas(
                 ui,
                 theme,
@@ -2761,7 +2917,7 @@ impl Grid {
             painter.rect_stroke(
                 rect.shrink(5.0),
                 10,
-                Stroke::new(2.0_f32, theme.accent),
+                Stroke::new(2.0_f32, theme.focus),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2999,7 +3155,8 @@ impl eframe::App for Grid {
                 active.middle_pan = false;
             }
             self.wire_gesture.cancel();
-            self.export_drag = None;
+            if let Some(active) = &mut self.active && active.move_start.is_some() { active.drag_paused = true; }
+            if let Some(drag) = &mut self.export_drag { drag.paused = true; }
         }
         let file_transition = design::ease(ctx, egui::Id::new("files-view-transition"), self.list);
         let view_opacity = if self.list {
@@ -3023,8 +3180,10 @@ impl eframe::App for Grid {
                     let actions = Rect::from_center_size(content.center(), vec2(300.0, 110.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(actions), |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.heading("Open a project");
-                            if ui.button("Open existing folder").clicked() {
+                            ui.label(design::heading(theme, "Open a workspace", 26.));
+                            ui.colored_label(theme.muted, "Choose a folder to see its files on the canvas.");
+                            ui.add_space(8.);
+                            if ui.add(design::primary(theme, "Open existing folder")).clicked() {
                                 self.open_project_folder(ctx);
                             }
                             if ui.button("New project").clicked() {
@@ -3038,8 +3197,11 @@ impl eframe::App for Grid {
                     egui::Frame::new()
                         .inner_margin(egui::Margin::symmetric(20, 15))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(design::heading(theme, "Project files", 24.0));
+                            if self.active.as_ref().is_some_and(|a| !a.inspector.hidden && (a.selected().is_some() || a.inspected_group_index().is_some())) {
+                                ui.set_max_width((ui.available_width() - inspector::width(content) - inspector::GUTTER).max(130.));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(design::heading(theme, "Files", 22.0));
                                 ui.selectable_value(&mut self.folder_view, false, "All files");
                                 ui.selectable_value(&mut self.folder_view, true, "Folders");
                             });
@@ -3068,6 +3230,7 @@ impl eframe::App for Grid {
         self.dialogs(ctx);
         self.conflict_dialog(ctx);
         self.rename_group_dialog(ctx);
+        self.batch_rename_dialog(ctx);
         self.organization_dialog(ctx);
         self.option_search_dialog(ctx);
         self.delete_dialog(ctx);
@@ -3316,7 +3479,7 @@ mod tests {
             .center();
         assert!(text_bounds(&thumbnails, "Titles only").is_none());
         assert!(text_bounds(&thumbnails, "Hide canvas thumbnails").is_none());
-        assert!(text_bounds(&thumbnails, "TXT").is_some());
+        let thumbnail_baseline = text_bounds(&thumbnails, "canvas-fixture.txt").unwrap().center().y;
 
         let hover = draw(vec![egui::Event::PointerMoved(button)], 0.016);
         assert!(text_bounds(&hover, "Hide canvas thumbnails").is_none());
@@ -3340,12 +3503,12 @@ mod tests {
         };
         let titles = click_toggle();
         assert!(text_bounds(&titles, "canvas-fixture.txt").is_some());
-        assert!(text_bounds(&titles, "TXT").is_none());
+        assert!(text_bounds(&titles, "canvas-fixture.txt").unwrap().center().y < thumbnail_baseline - 20.);
         let saved: Settings = storage::load(&temp.path().join("data/settings.json"))?;
         assert!(saved.canvas_titles_only);
 
         let restored = click_toggle();
-        assert!(text_bounds(&restored, "TXT").is_some());
+        assert!((text_bounds(&restored, "canvas-fixture.txt").unwrap().center().y - thumbnail_baseline).abs() < 1.);
         let saved: Settings = storage::load(&temp.path().join("data/settings.json"))?;
         assert!(!saved.canvas_titles_only);
         Ok(())
@@ -3863,7 +4026,7 @@ fn duplicate_transfer_waits_for_choice() -> std::io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let ctx = egui::Context::default();
     let root = tmp.path().join("project");
-    let folder = root.join("Imports/Documents");
+    let folder = root.clone();
     fs::create_dir_all(&folder)?;
     let source = tmp.path().join("duplicate.txt");
     let dest = folder.join("duplicate.txt");

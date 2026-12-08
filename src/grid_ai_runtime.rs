@@ -23,24 +23,6 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn prepare(&self) -> Arc<Client> {
-        let client = self.client();
-        #[cfg(test)]
-        if client.test_executable.is_none() {
-            return client;
-        }
-        if !client.preparing.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            let worker = client.clone();
-            std::thread::spawn(move || {
-                if let Ok(mut server) = worker.server.lock() {
-                    let _ = worker.ensure_started(&mut server);
-                }
-                worker.preparing.store(false, std::sync::atomic::Ordering::Release);
-            });
-        }
-        client
-    }
-
     pub(super) fn client(&self) -> Arc<Client> {
         Arc::clone(&self.client)
     }
@@ -70,7 +52,8 @@ impl Drop for Runtime {
 
 #[derive(Default)]
 pub(super) struct Client {
-    preparing: std::sync::atomic::AtomicBool,
+    names: Mutex<std::collections::VecDeque<(String, Value, String)>>,
+    failure: Mutex<Option<(Instant, String)>>,
     server: Mutex<Option<Server>>,
     job: Mutex<JobState>,
     #[cfg(test)]
@@ -121,7 +104,18 @@ struct Server {
     key: String,
 }
 
+#[derive(serde::Deserialize)]
+struct ModelConfig {
+    name: String,
+    revision: String,
+    prompt_version: String,
+    language: String,
+    projector: String,
+    runtime_args: Vec<String>,
+}
+
 struct ModelFiles {
+    config: ModelConfig,
     folder: PathBuf,
     runner: PathBuf,
     model: PathBuf,
@@ -131,12 +125,14 @@ struct ModelFiles {
 impl ModelFiles {
     fn in_folder(folder: PathBuf) -> Option<Self> {
         let runner = folder.join("runtime/llama-server.exe");
-        let model = folder.join("models/SmolVLM2-500M-Video-Instruct-Q8_0.gguf");
-        let projector = folder.join("models/mmproj-SmolVLM2-500M-Video-Instruct-Q8_0.gguf");
+        let config: ModelConfig = serde_json::from_slice(&std::fs::read(folder.join("model.json")).ok()?).ok()?;
+        let model = folder.join("models").join(&config.language);
+        let projector = folder.join("models").join(&config.projector);
         let complete = [&runner, &model, &projector]
             .into_iter()
             .all(|path| path.is_file());
         complete.then_some(Self {
+            config,
             folder,
             runner,
             model,
@@ -164,11 +160,9 @@ fn development_model_fallback_keeps_packaged_assets_first() -> io::Result<()> {
     let write_assets = |folder: &Path| -> io::Result<()> {
         std::fs::create_dir_all(folder.join("runtime"))?;
         std::fs::create_dir_all(folder.join("models"))?;
-        for file in [
-            "runtime/llama-server.exe",
-            "models/SmolVLM2-500M-Video-Instruct-Q8_0.gguf",
-            "models/mmproj-SmolVLM2-500M-Video-Instruct-Q8_0.gguf",
-        ] {
+        let config = json!({"name":"Test","revision":"test","prompt_version":"1","runtime_args":[],"language":"language.gguf","projector":"vision.gguf"});
+        std::fs::write(folder.join("model.json"), config.to_string())?;
+        for file in ["runtime/llama-server.exe", "models/language.gguf", "models/vision.gguf"] {
             std::fs::write(folder.join(file), [])?;
         }
         Ok(())
@@ -193,6 +187,18 @@ impl Drop for Server {
 
 impl Client {
     #[cfg(test)]
+    pub(super) fn peak_process_commit(&self) -> io::Result<usize> {
+        let job = self.job.lock().unwrap();
+        let handle = job.handle.as_ref().ok_or_else(|| io::Error::other("Model has not started"))?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        checked(unsafe {
+            QueryInformationJobObject(handle.0, JobObjectExtendedLimitInformation,
+                (&raw mut limits).cast(), size_of_val(&limits) as u32, std::ptr::null_mut())
+        })?;
+        Ok(limits.PeakProcessMemoryUsed)
+    }
+
+    #[cfg(test)]
     pub(super) fn running(&self) -> io::Result<bool> {
         self.server
             .lock()
@@ -207,54 +213,168 @@ impl Client {
         &self,
         prompt: &str,
         data: &Value,
-        max_tokens: u32,
-        temperature: f32,
         progress: &mut dyn FnMut(f32) -> io::Result<()>,
     ) -> io::Result<Option<String>> {
+        Ok(self
+            .complete_many(prompt, std::slice::from_ref(data), progress)?
+            .pop()
+            .flatten())
+    }
+
+    // All callers share the same model and bounded evidence cache. Holding the
+    // server lock through lookup also coalesces concurrent duplicate requests.
+    pub(super) fn complete_many(
+        &self,
+        prompt: &str,
+        inputs: &[Value],
+        progress: &mut dyn FnMut(f32) -> io::Result<()>,
+    ) -> io::Result<Vec<Option<String>>> {
         let mut server = self
             .server
             .lock()
-            .map_err(|_| io::Error::other("The GRID AI worker was interrupted."))?;
+            .map_err(|_| io::Error::other("AI worker interrupted."))?;
         progress(0.20)?;
-        self.ensure_started(&mut server)?;
-        let server = server.as_ref().unwrap();
-        progress(0.35)?;
-        let body = serde_json::to_vec(&json!({
-            "model": "grid-local",
-            "temperature": temperature, "top_k": 10,
-            "cache_prompt": true,
-            "stream": true,
-            "max_tokens": max_tokens,
-            "messages": [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": data}
-            ],
-            "response_format": {"type":"json_schema","json_schema":{"name":"name","schema":{
-                "type":"object","properties":{"subject":{"type":"string","maxLength":48}},
-                "required":["subject"],"additionalProperties":false
-            }}}
-        }))?;
-        let mut stream = NameStream::default();
-        server.request("/v1/chat/completions", Some(&body), 120_000, &mut |bytes| {
-            stream.feed(bytes)?;
-            // Measure generated characters against the bounded response size.
-            progress(0.40 + 0.54 * (stream.content.chars().count() as f32 / 64.0).min(1.0))
-        })?;
-        progress(0.96)?;
-        Ok(stream.subject())
+        let mut names = self.names.lock().unwrap_or_else(|p| p.into_inner());
+        let config = self.assets()?.config;
+        let namespace = format!("{}:{}:{}", config.revision, config.prompt_version, prompt);
+        let mut missing = Vec::<&Value>::new();
+        let mut result = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let cached = names
+                .iter()
+                .find(|(version, key, _)| version == &namespace && key == input)
+                .map(|(_, _, value)| value.clone());
+            if cached.is_none() && !missing.contains(&input) {
+                missing.push(input);
+            }
+            result.push(cached);
+        }
+        if missing.is_empty() {
+            progress(1.)?;
+            return Ok(result);
+        }
+        if let Some((at, message)) = &*self.failure.lock().unwrap_or_else(|p| p.into_inner())
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            return Err(io::Error::other(message.clone()));
+        }
+        let reply: io::Result<_> = (|| {
+            self.ensure_started(&mut server, progress)?;
+            progress(0.35)?;
+            let single = missing.len() == 1;
+            let keys: Vec<_> = (0..missing.len())
+                .map(|i| {
+                    if single {
+                        "subject".into()
+                    } else {
+                        format!("file_{}", i + 1)
+                    }
+                })
+                .collect();
+            let properties: serde_json::Map<_, _> = keys
+                .iter()
+                .map(|k| (k.clone(), json!({"type":"string","maxLength":48})))
+                .collect();
+            let content = if single {
+                missing[0].clone()
+            } else {
+                let evidence: serde_json::Map<_, _> = keys
+                    .iter()
+                    .zip(&missing)
+                    .map(|(k, v)| (k.clone(), (*v).clone()))
+                    .collect();
+                json!(format!(
+                    "Return one independent filename subject per key in this object.\n{}",
+                    Value::Object(evidence)
+                ))
+            };
+            let body = serde_json::to_vec(&json!({
+                "model":"grid-local", "temperature":0.0, "cache_prompt":true, "stream":true,
+                "max_tokens":48 * missing.len(),
+                "messages":[{"role":"system","content":prompt},{"role":"user","content":content}],
+                "response_format":{"type":"json_schema","json_schema":{"name":"filenames","schema":{
+                    "type":"object","properties":properties,"required":keys,"additionalProperties":false
+                }}}
+            }))?;
+            let mut stream = NameStream::default();
+            let started = Instant::now();
+            server.as_ref().unwrap().request(
+                "/v1/chat/completions",
+                Some(&body),
+                90_000,
+                &mut |bytes| {
+                    if started.elapsed() > Duration::from_secs(120) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Filename generation timed out.",
+                        ));
+                    }
+                    stream.feed(bytes)?;
+                    progress(
+                        0.4 + 0.54
+                            * (stream.content.len() as f32 / (64 * missing.len()) as f32).min(1.),
+                    )
+                },
+            )?;
+            let value = stream.value().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Incomplete AI response. Try again.",
+                )
+            })?;
+            for (input, key) in missing.iter().zip(keys) {
+                let title = value[&key]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && s.chars().count() <= 48);
+                for (i, candidate) in inputs.iter().enumerate() {
+                    if input == &candidate {
+                        result[i] = title.map(str::to_owned);
+                    }
+                }
+                if let Some(title) =
+                    title.filter(|title| super::grid_ai::model_stem(title).is_some())
+                {
+                    if names.len() == 128 {
+                        names.pop_front();
+                    }
+                    names.push_back((namespace.clone(), (*input).clone(), title.to_owned()));
+                }
+            }
+            progress(0.96)?;
+            Ok(result)
+        })();
+        if let Err(error) = &reply
+            && !matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted
+                    | io::ErrorKind::InvalidData
+                    | io::ErrorKind::InvalidInput
+            )
+        {
+            *server = None;
+            *self.failure.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some((Instant::now(), error.to_string()));
+        }
+        reply
     }
 
-    fn ensure_started(&self, server: &mut Option<Server>) -> io::Result<()> {
-        if let Some(current) = server.as_mut() && current.child.try_wait()?.is_some() {
+    fn ensure_started(
+        &self,
+        server: &mut Option<Server>,
+        progress: &mut dyn FnMut(f32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(current) = server.as_mut()
+            && current.child.try_wait()?.is_some()
+        {
             *server = None;
         }
         if server.is_none() {
-            *server = Some(self.start()?);
+            *server = Some(self.start(progress)?);
         }
         Ok(())
     }
 
-    fn start(&self) -> io::Result<Server> {
+    fn assets(&self) -> io::Result<ModelFiles> {
         let executable = std::env::current_exe()?;
         let development_folder = if cfg!(debug_assertions) {
             Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../VLM/GRID AI"))
@@ -268,6 +388,15 @@ impl Client {
         }?;
         #[cfg(not(test))]
         let model_files = find_model(&executable, development_folder)?;
+        Ok(model_files)
+    }
+
+    pub(super) fn model_label(&self) -> String {
+        self.assets().map_or_else(|e| e.to_string(), |m| format!("{}  ·  {}", m.config.name, m.config.revision.chars().take(8).collect::<String>()))
+    }
+
+    fn start(&self, progress: &mut dyn FnMut(f32) -> io::Result<()>) -> io::Result<Server> {
+        let model_files = self.assets()?;
         let mut secret = [0_u8; 24];
         let status = unsafe {
             BCryptGenRandom(
@@ -309,41 +438,14 @@ impl Client {
                 command.env_remove(key);
             }
         }
-        let threads = std::thread::available_parallelism()
-            .map_or(2, |count| count.get().saturating_sub(1).clamp(1, 7))
-            .to_string();
         let child = command
             .current_dir(&model_files.folder)
             .arg("-m")
             .arg(model_files.model)
             .arg("--mmproj")
             .arg(model_files.projector)
-            .args([
-                "--alias",
-                "grid-local",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--api-key",
-                &key,
-                "-ngl",
-                "0",
-                "--no-mmproj-offload",
-                "-t",
-                &threads,
-                "-tb",
-                &threads,
-                "-np",
-                "1",
-                "-c",
-                "4096",
-                "--offline",
-                "--no-ui",
-                "--no-cache-prompt",
-                "--no-warmup",
-                "--no-context-shift",
-            ])
+            .args(&model_files.config.runtime_args)
+            .args(["--port", &port.to_string(), "--api-key", &key, "--no-ui"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -358,21 +460,22 @@ impl Client {
         })?;
         drop(state);
         let start = Instant::now();
+        let mut last_health = None;
         while start.elapsed() < Duration::from_secs(300) {
+            progress(0.22)?;
             if let Some(status) = server.child.try_wait()? {
                 return Err(io::Error::other(format!(
                     "GRID AI stopped during startup ({status})."
                 )));
             }
-            if server
-                .request("/health", None, 700, &mut |_| Ok(()))
-                .is_ok()
-            {
-                return Ok(server);
+            match server.request("/health", None, 700, &mut |_| Ok(())) {
+                Ok(()) => return Ok(server),
+                Err(error) => last_health = Some(error),
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        Err(io::Error::other("GRID AI took too long to start."))
+        Err(io::Error::new(io::ErrorKind::TimedOut, format!("Local AI startup timed out. {}",
+            last_health.map(|error| error.to_string()).unwrap_or_default())))
     }
 }
 
@@ -472,7 +575,8 @@ impl Server {
                 std::ptr::null_mut(),
             ))?;
             if status != 200 {
-                return Err(io::Error::other(format!("GRID AI returned HTTP {status}.")));
+                let kind = if matches!(status, 400 | 413 | 422) { io::ErrorKind::InvalidInput } else { io::ErrorKind::Other };
+                return Err(io::Error::new(kind, format!("GRID AI returned HTTP {status}.")));
             }
             let mut received = 0;
             let mut chunk = [0_u8; 8192];
@@ -534,12 +638,8 @@ impl NameStream {
         Ok(())
     }
 
-    fn subject(&self) -> Option<String> {
-        if !self.finished {
-            return None;
-        }
-        let value: Value = serde_json::from_str(&self.content).ok()?;
-        value["subject"].as_str().map(str::to_owned)
+    fn value(&self) -> Option<Value> {
+        self.finished.then(|| serde_json::from_str(&self.content).ok()).flatten()
     }
 }
 
@@ -551,9 +651,9 @@ fn fragmented_reply_requires_a_complete_name() {
         for byte in format!("data: {event}\r\n\r\n").bytes() {
             stream.feed(&[byte]).unwrap();
         }
-        assert_eq!(stream.subject().is_some(), finish.is_some());
+        assert_eq!(stream.value().and_then(|v| v["subject"].as_str().map(str::to_owned)).is_some(), finish.is_some());
     }
-    assert_eq!(stream.subject().unwrap(), "café menu");
+    assert_eq!(stream.value().and_then(|v| v["subject"].as_str().map(str::to_owned)).unwrap(), "café menu");
     stream.content.pop();
-    assert!(stream.subject().is_none());
+    assert!(stream.value().and_then(|v| v["subject"].as_str().map(str::to_owned)).is_none());
 }

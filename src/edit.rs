@@ -124,6 +124,10 @@ impl Grid {
 
     pub(super) fn edit_menu(&mut self, ui: &mut egui::Ui, target: Option<egui::Id>) {
         if target.is_none() {
+            if self.can_undo_renames() && ui.button("Undo file renames").clicked() {
+                self.undo_renames(ui.ctx());
+                ui.close();
+            }
             for (redo, label, shortcut) in [(false, "Undo", "Ctrl+Z"), (true, "Redo", "Ctrl+Y")] {
                 if ui.add_enabled(self.history_available(redo), egui::Button::new(label).shortcut_text(shortcut)).clicked() {
                     ui.close();

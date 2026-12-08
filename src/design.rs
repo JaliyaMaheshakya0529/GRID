@@ -109,14 +109,14 @@ pub fn apply(theme: Theme, ctx: &egui::Context) {
     visuals.window_stroke = Stroke::new(1.0_f32, theme.border);
     visuals.window_corner_radius = (theme.window_radius.round() as u8).into();
     visuals.selection.bg_fill = theme.selection;
-    visuals.selection.stroke.color = theme.accent;
+    visuals.selection.stroke.color = theme.focus;
     visuals.override_text_color = None;
     visuals.widgets.noninteractive.fg_stroke.color = theme.text;
     visuals.widgets.noninteractive.bg_stroke.color = theme.border;
     for (widget, fill, text) in [
         (&mut visuals.widgets.inactive, theme.card, theme.text),
         (&mut visuals.widgets.hovered, theme.hover, theme.text),
-        (&mut visuals.widgets.active, theme.pressed, theme.accent),
+        (&mut visuals.widgets.active, theme.pressed, theme.focus),
         (&mut visuals.widgets.open, theme.card, theme.text),
     ] {
         widget.bg_fill = fill;
@@ -176,7 +176,7 @@ pub fn primary(theme: Theme, text: &str) -> egui::Button<'_> {
             .color(theme.accent_text),
     )
     .fill(theme.accent)
-    .stroke(Stroke::NONE)
+    .stroke(Stroke::new(1., theme.border))
     .corner_radius(theme.button_radius.round() as u8)
     .min_size(action_size())
 }
@@ -423,10 +423,10 @@ pub fn floating_frame(theme: Theme) -> egui::Frame {
         .corner_radius(theme.window_radius.round() as u8)
         .inner_margin(egui::Margin::same(12))
         .shadow(egui::epaint::Shadow {
-            offset: [0, 6],
-            blur: 16,
+            offset: [0, 3],
+            blur: 10,
             spread: 0,
-            color: Color32::from_black_alpha(115),
+            color: Color32::from_black_alpha(38),
         })
 }
 
@@ -469,7 +469,7 @@ pub fn menu_style(style: &mut egui::Style) {
     egui::containers::menu::menu_style(style);
     style.spacing.item_spacing = vec2(4.0, 2.0);
     style.spacing.button_padding = vec2(9.0, 3.0);
-    style.spacing.interact_size.y = 29.0;
+    style.spacing.interact_size.y = 32.0;
     style.spacing.menu_margin = egui::Margin::same(6);
 }
 
@@ -736,7 +736,7 @@ pub fn empty_canvas(
         painter,
         Rect::from_center_size(icon.center(), vec2(24., 24.)),
         Icon::NewFolder,
-        theme.accent,
+        theme.focus,
     );
     painter.text(
         center - vec2(0., 21.),
@@ -800,7 +800,7 @@ pub fn app_icon(theme: Theme) -> egui::IconData {
                     255,
                 ]
             } else {
-                [theme.accent.r(), theme.accent.g(), theme.accent.b(), 255]
+                [theme.focus.r(), theme.focus.g(), theme.focus.b(), 255]
             };
             rgba.extend(pixel);
         }

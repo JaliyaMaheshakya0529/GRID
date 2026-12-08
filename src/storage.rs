@@ -27,6 +27,9 @@ pub struct VirtualFolder {
     pub members: HashSet<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_category: Option<String>,
+    /// World-space origin reserved for an explicitly created empty group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<[f32; 2]>,
 }
 
 pub const METADATA_TEMP_PREFIX: &str = ".grid-metadata-";
@@ -35,6 +38,7 @@ pub const METADATA_TEMP_PREFIX: &str = ".grid-metadata-";
 #[serde(default)]
 pub struct Settings {
     pub appearance: crate::theme::Mode,
+    pub accent: [u8; 3],
     pub canvas_titles_only: bool,
     pub auto_rename_imports: bool,
     pub review_ai_names: bool,
@@ -290,15 +294,6 @@ pub fn new_project(root: &Path, name: &str) -> io::Result<PathBuf> {
     }
     let path = root.join(name);
     fs::create_dir(&path)?;
-    for folder in FOLDERS {
-        if let Err(error) = fs::create_dir(path.join(folder)) {
-            for created in FOLDERS {
-                let _ = fs::remove_dir(path.join(created));
-            }
-            let _ = fs::remove_dir(&path);
-            return Err(error);
-        }
-    }
     Ok(path)
 }
 
@@ -309,6 +304,14 @@ pub fn extension(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+pub fn group_type(path: &Path) -> &'static str {
+    match category(path) {
+        "Video" => "Videos",
+        "Unsorted" | "3D" | "Design" | "Archives" => "Other",
+        category => category,
+    }
+}
+
 pub fn category(path: &Path) -> &'static str {
     let extension = extension(path);
     if super::document_preview::office_format(&extension) {
@@ -316,9 +319,9 @@ pub fn category(path: &Path) -> &'static str {
     }
     match extension.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "tiff" | "tif" | "bmp" | "ico"
-        | "avif" => "Images",
-        "mov" | "mp4" | "mkv" | "avi" | "webm" | "mxf" | "m4v" => "Video",
-        "wav" | "mp3" | "aac" | "flac" | "ogg" | "m4a" | "aiff" => "Audio",
+        | "avif" | "heic" | "heif" | "jxl" | "dng" | "tga" | "exr" | "hdr" | "qoi" | "svgz" => "Images",
+        "mov" | "mp4" | "mkv" | "avi" | "webm" | "mxf" | "m4v" | "wmv" | "flv" | "mpeg" | "mpg" | "mts" | "m2ts" | "3gp" => "Video",
+        "wav" | "mp3" | "aac" | "flac" | "ogg" | "m4a" | "aiff" | "aif" | "aifc" | "opus" | "wma" | "weba" | "mka" | "mid" | "midi" => "Audio",
         "pdf" | "doc" | "xls" | "ppt" | "odt" | "ods" | "odp" | "rtf" | "txt" | "md"
         | "markdown" | "csv" | "tsv" | "rst" => "Documents",
         "blend" | "fbx" | "obj" | "glb" | "gltf" | "stl" => "3D",
@@ -542,11 +545,49 @@ pub(super) fn import_file(
             .parent()
             .ok_or_else(|| io::Error::other("Missing file directory"))?
             .to_owned(),
-        Err(_) if project.managed => root.join(category(&source)),
-        Err(_) => root.join("Imports").join(category(&source)),
+        Err(_) => root.clone(),
     };
     ensure_folder(&root, &folder)?;
     copy_to_folder(&root, &folder, &source, copy, name, progress)
+}
+
+// Old projects may have hidden cards in category folders. Reimporting the
+// original restores that card at its saved location, including a missing copy.
+pub(super) fn restore_legacy_import(
+    root: &Path,
+    managed: bool,
+    source: &Path,
+    visibility: &FileVisibility,
+    progress: impl FnMut(f32),
+) -> io::Result<Option<Imported>> {
+    let Some(name) = source.file_name() else {
+        return Ok(None);
+    };
+    let parent = if managed {
+        PathBuf::new()
+    } else {
+        PathBuf::from("Imports")
+    }
+    .join(category(source));
+    let relative = parent.join(name);
+    if !visibility.is_hidden(&relative) {
+        return Ok(None);
+    }
+    let dest = root.join(&relative);
+    if dest.is_file() && identical_files(source, &dest)? {
+        let actual = dest.canonicalize()?;
+        if actual.strip_prefix(root).ok() == Some(relative.as_path()) {
+            return Ok(Some(Imported::Existing(relative)));
+        }
+    } else if !dest.exists()
+        && (visibility.hidden_paths.contains(&relative)
+            || visibility.hidden_cards.contains_key(&relative))
+    {
+        let folder = root.join(parent);
+        ensure_folder(root, &folder)?;
+        return copy_to_folder(root, &folder, source, None, None, progress).map(Some);
+    }
+    Ok(None)
 }
 
 pub fn ensure_folder(root: &Path, folder: &Path) -> io::Result<()> {
@@ -799,6 +840,7 @@ mod tests {
             root,
             managed: true,
         };
+        assert_eq!(fs::read_dir(&project.root)?.count(), 0);
         for (name, folder) in [
             ("photo.PNG", "Images"),
             ("model.blend", "3D"),
@@ -809,23 +851,24 @@ mod tests {
         ] {
             let source = downloads.path().join(name);
             fs::write(&source, name)?;
-            let path = Path::new(folder).join(name);
+            assert_eq!(category(&source), folder);
+            let path = PathBuf::from(name);
             assert_eq!(import(&project, &source)?, Imported::Added(path.clone()));
             assert_eq!(fs::read_to_string(project.root.join(path))?, name);
             assert!(source.is_file());
         }
         assert_eq!(
             import(&project, &downloads.path().join("photo.PNG"))?,
-            Imported::Existing(Path::new("Images").join("photo.PNG"))
+            Imported::Existing(PathBuf::from("photo.PNG"))
         );
         fs::write(downloads.path().join("photo.PNG"), b"PHOTO.png")?;
         assert_eq!(
             import(&project, &downloads.path().join("photo.PNG"))?,
-            Imported::Added(Path::new("Images").join("photo (2).PNG"))
+            Imported::Added(PathBuf::from("photo (2).PNG"))
         );
         assert_eq!(
             import(&project, &downloads.path().join("photo.PNG"))?,
-            Imported::Existing(Path::new("Images").join("photo (2).PNG"))
+            Imported::Existing(PathBuf::from("photo (2).PNG"))
         );
         assert!(import(&project, &downloads.path().join("missing.PNG")).is_err());
         let Scan { files, errors, .. } = scan(&project.root);
@@ -835,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_project_only_creates_import_folders_on_drop() -> io::Result<()> {
+    fn existing_project_imports_flat_and_preserves_existing_structure() -> io::Result<()> {
         let project_dir = tempfile::tempdir()?;
         let source_dir = tempfile::tempdir()?;
         fs::create_dir(project_dir.path().join("src"))?;
@@ -857,7 +900,7 @@ mod tests {
         fs::write(&source, b"sample")?;
         assert_eq!(
             import(&project, &source)?,
-            Imported::Added(Path::new("Imports").join("Images").join("sample.png"))
+            Imported::Added(PathBuf::from("sample.png"))
         );
         assert_eq!(fs::read_to_string(main)?, "fn main() {}");
         assert!(new_project(project_dir.path(), "..").is_err());

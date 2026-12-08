@@ -37,7 +37,7 @@ struct Action {
 }
 
 fn same_group(a: &VirtualFolder, b: &VirtualFolder) -> bool {
-    a.hidden_key == b.hidden_key && a.name == b.name && a.members == b.members && a.import_category == b.import_category
+    a.anchor == b.anchor && a.hidden_key == b.hidden_key && a.name == b.name && a.members == b.members && a.import_category == b.import_category
 }
 
 fn wire_key(wire: &Wire) -> (u64, u64) {
@@ -213,9 +213,6 @@ impl History {
         self.redo.clear();
     }
 
-    pub(super) fn card_moves(&mut self, moves: Vec<(u64, [f32; 2], [f32; 2])>) {
-        self.push(Action { moves, ..Default::default() });
-    }
 
     pub(super) fn groups(&mut self, before: &[VirtualFolder], after: &[VirtualFolder]) {
         self.group_moves(before,after,Vec::new());
@@ -343,11 +340,26 @@ impl Active {
         }
     }
 
+    pub(super) fn clear_drag(&mut self) {
+        self.card_drag = None;
+        self.drag_widget = None;
+        self.drag_cursor = None;
+        self.drag_paused = false;
+        self.click_to_drop = false;
+    }
+
     pub(super) fn finish_move(&mut self) {
         if self.move_start.is_some() {
             self.separate_canvas_items(&[], false, false);
         }
-        self.card_drag = None;
+        self.clear_drag();
+        if let Some((index, anchor)) = self.empty_drag_start.take() {
+            let mut before = self.layout.folders.clone();
+            if let Some(group) = before.get_mut(index) {
+                group.anchor = Some(anchor);
+                self.history.groups(&before, &self.layout.folders);
+            }
+        }
         if let Some(start) = self.move_start.take() {
             self.history.push(Action {
                 moves: self

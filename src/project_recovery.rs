@@ -4,7 +4,7 @@ use std::{io, path::PathBuf};
 pub(super) enum Transition {
     Close,
     Select(Project),
-    Open(PathBuf, bool, bool),
+    Open(PathBuf, bool),
     Navigate(chrome::Direction),
     Delete(Deletion),
 }
@@ -30,12 +30,9 @@ impl Grid {
         match transition {
             Transition::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Transition::Select(project) => self.select_saved_project(project, ctx),
-            Transition::Open(root, managed, review) => {
+            Transition::Open(root, managed) => {
                 let project = self.register_project(root, managed);
                 self.select_saved_project(project, ctx);
-                if review {
-                    self.review_organization(true);
-                }
             }
             Transition::Navigate(direction) => self.navigate_saved_projects(ctx, direction),
             Transition::Delete(deletion) => self.deletion = Some(deletion),

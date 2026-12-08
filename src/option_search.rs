@@ -38,7 +38,7 @@ const OPTIONS: [(OptionAction, &str); 22] = [
     (OptionAction::ZoomSelection, "Zoom to selection"),
     (OptionAction::Refresh, "Refresh files"),
     (OptionAction::Rearrange, "Rearrange files on disk"),
-    (OptionAction::TidyCanvas, "Clean up items"),
+    (OptionAction::TidyCanvas, "Clean up by file type"),
     (OptionAction::Rename, "Rename · F2"),
     (OptionAction::Details, "Details · Alt+Enter"),
     (OptionAction::Group, "Group · Ctrl+G"),
@@ -122,7 +122,7 @@ impl Grid {
                 if let Some(active) = &self.active {
                     for (index, group) in active.layout.folders.iter().enumerate() {
                         let label = format!("Move to group · {}", group.name);
-                        if !group.members.is_empty() && !active.selection.is_subset(&group.members)
+                        if (group.anchor.is_some() || !group.members.is_empty()) && !active.selection.is_subset(&group.members)
                             && storage::matches_search(&label.to_lowercase(), &query) {
                             groups.push((SearchResult::Option(OptionAction::MoveGroup(index)), label));
                         }
@@ -237,7 +237,7 @@ impl Grid {
 
     fn option_enabled(&self, action: OptionAction) -> bool {
         match action {
-            OptionAction::Rename => self.active.as_ref().is_some_and(|a| a.selection.len()==1 && a.selected().is_some_and(|c| c.present)),
+            OptionAction::Rename => self.active.as_ref().is_some_and(|a| a.layout.cards.iter().any(|c| c.present && a.selection.contains(&c.id))),
             OptionAction::Details => self.active.as_ref().is_some_and(|a| a.selection.len()==1),
             OptionAction::Group => self.active.as_ref().is_some_and(|a| !a.selection.is_empty()),
             OptionAction::RemoveGroup => self.active.as_ref().is_some_and(|a| a.layout.folders.iter().any(|g| !g.members.is_disjoint(&a.selection))),
@@ -262,7 +262,7 @@ impl Grid {
 
     fn run_option(&mut self, action: OptionAction, ctx: &egui::Context) {
         match action {
-            OptionAction::Rename => self.ai_rename(self.active.as_ref().unwrap().selected.unwrap(), ctx),
+            OptionAction::Rename => self.begin_batch_rename(ctx),
             OptionAction::Details => self.show_details(self.active.as_ref().unwrap().selected.unwrap(), ctx),
             OptionAction::Group => self.active.as_mut().unwrap().group_selection(ctx, None),
             OptionAction::RemoveGroup | OptionAction::MoveGroup(_) => {
@@ -285,7 +285,7 @@ impl Grid {
                 self.fit_target = Some(super::CanvasFit::Selection);
             }
             OptionAction::TidyCanvas => self.tidy_canvas(ctx),
-            OptionAction::Rearrange => self.review_organization(false),
+            OptionAction::Rearrange => self.review_organization(),
             OptionAction::Refresh => self.refresh_project(ctx),
             OptionAction::FindFiles => {
                 self.search = true;

@@ -50,7 +50,11 @@ pub(super) fn move_named_item(
     if !rearrange && let Ok(relative) = source.strip_prefix(&root) {
         return Ok(storage::Imported::Existing(relative.to_owned()));
     }
-    let folder = base(project).join(storage::category(&source));
+    let folder = if rearrange {
+        base(project).join(storage::category(&source))
+    } else {
+        project.root.clone()
+    };
     if root.starts_with(&source) {
         return Err(io::Error::other("Cannot move a folder inside itself"));
     }
@@ -80,7 +84,7 @@ pub fn copy_folder(project: &Project, source: &Path) -> io::Result<storage::Impo
             .ok_or_else(|| io::Error::other("Missing parent"))?
             .to_owned()
     } else {
-        base(&project).join("Unsorted")
+        project.root.clone()
     };
     storage::ensure_folder(&project.root, &parent)?;
     let staging = tempfile::Builder::new()
@@ -272,14 +276,13 @@ fn inspect_tree(root: &Path, excluded: &[PathBuf], categories: &Path) -> io::Res
 }
 
 pub struct Review {
-    opening: bool,
     receiver: mpsc::Receiver<io::Result<Plan>>,
     plan: Option<io::Result<Plan>>,
     confirmed: Option<Plan>,
 }
 
 impl Grid {
-    pub(super) fn review_organization(&mut self, opening: bool) {
+    pub(super) fn review_organization(&mut self) {
         let Some(active) = &self.active else { return };
         let root = active.project.root.clone();
         let excluded = active.excluded.clone();
@@ -289,7 +292,6 @@ impl Grid {
             let _ = tx.send(inspect(&root, &excluded, &categories));
         });
         self.organization = Some(Review {
-            opening,
             receiver,
             plan: None,
             confirmed: None,
@@ -369,11 +371,7 @@ impl Grid {
             .frame(super::design::dialog_frame(theme))
             .show(ctx, |ui| {
                 ui.set_width(500.);
-                let title = if review.opening {
-                    "Organize this folder"
-                } else {
-                    "Rearrange files on disk"
-                };
+                let title = "Rearrange files on disk";
                 if super::design::dialog_header(ui, theme, title, "Close organization review", true)
                     .clicked()
                 {
@@ -470,60 +468,48 @@ impl Grid {
                                 .add(super::design::primary(theme, "Move files"))
                                 .clicked()
                         {
-                            return Some(true);
+                            return true;
                         }
-                    }
-                    if review.opening && ui.button("Keep current locations").clicked() {
-                        return Some(false);
                     }
                     if ui.add(crate::design::secondary("Close")).clicked() {
                         ui.close();
                     }
-                    None
+                    false
                 })
                 .inner
             });
         if modal.should_close() {
             return;
         }
-        if modal.inner == Some(true) && !validated {
-            self.review_organization(review.opening);
+        if modal.inner && !validated {
+            self.review_organization();
             self.organization.as_mut().unwrap().confirmed = review.plan.take().and_then(Result::ok);
             return;
         }
-        if let Some(arrange) = modal.inner.or(validated.then_some(true)) {
+        if validated {
             let result = (|| -> io::Result<usize> {
-                for folder in storage::FOLDERS {
-                    storage::ensure_folder(
-                        &active.project.root,
-                        &base(&active.project).join(folder),
-                    )?;
-                }
                 let mut count = 0;
-                if arrange {
-                    for file in &review.plan.take().unwrap()?.files {
-                        if !fs::symlink_metadata(file)?.is_file()
-                            || file.canonicalize()?
-                                != active.project.root.canonicalize()?.join(
-                                    file.strip_prefix(&active.project.root)
-                                        .map_err(io::Error::other)?,
-                                )
-                        {
-                            return Err(io::Error::other("An item changed since the review"));
-                        }
-                        if let storage::Imported::Added(dest) =
-                            move_item(&active.project, file, true)?
-                        {
-                            active.apply_rename(file, &active.project.root.join(dest));
-                            active.mark_edited(ctx);
-                            count += 1;
-                        }
+                for file in &review.plan.take().unwrap()?.files {
+                    if !fs::symlink_metadata(file)?.is_file()
+                        || file.canonicalize()?
+                            != active.project.root.canonicalize()?.join(
+                                file.strip_prefix(&active.project.root)
+                                    .map_err(io::Error::other)?,
+                            )
+                    {
+                        return Err(io::Error::other("An item changed since the review"));
+                    }
+                    if let storage::Imported::Added(dest) = move_item(&active.project, file, true)?
+                    {
+                        active.apply_rename(file, &active.project.root.join(dest));
+                        active.mark_edited(ctx);
+                        count += 1;
                     }
                 }
                 Ok(count)
             })();
             self.status = match result {
-                Ok(n) => format!("Organized {n} existing files. Import folders are ready."),
+                Ok(n) => format!("Moved {n} files into type folders."),
                 Err(e) => format!("Organization stopped: {e}"),
             };
             active.restart_scan(ctx);
@@ -617,11 +603,11 @@ mod tests {
             assert!(!file.exists());
         }
         assert_eq!(
-            fs::read_to_string(root.join("Imports/Video/clip.mov"))?,
+            fs::read_to_string(root.join("clip.mov"))?,
             "one"
         );
         assert_eq!(
-            fs::read_to_string(root.join("Imports/Video/clip (2).mov"))?,
+            fs::read_to_string(root.join("clip (2).mov"))?,
             "two"
         );
         let folder = dir.path().join("edit");
@@ -631,7 +617,7 @@ mod tests {
         copy_folder(&project, &folder)?;
         assert!(folder.join("footage/clip.mov").is_file());
         assert!(
-            root.join("Imports/Unsorted/edit (2)/footage/clip.mov")
+            root.join("edit (2)/footage/clip.mov")
                 .is_file()
         );
         Ok(())

@@ -32,7 +32,7 @@ impl Grid {
             active.inspector.last_selection.clone_from(&active.selection);
             active.inspector.open();
         }
-        let selected = self.active.as_ref().and_then(Active::selected).is_some();
+        let selected = self.active.as_ref().is_some_and(|a| a.selected().is_some() || a.inspected_group_index().is_some());
         let theme = self.theme;
         let id = egui::Id::new("file-inspector");
         let now = ctx.input(|i| i.time);
@@ -110,7 +110,21 @@ impl Grid {
                         .show(&mut body, |ui| {
                             ui.spacing_mut().item_spacing = vec2(8., 8.);
                             ui.spacing_mut().interact_size.y = 34.;
-                            self.file_details(ui, theme);
+                            if let Some(index) = self.active.as_ref().and_then(Active::inspected_group_index) {
+                                let active = self.active.as_mut().unwrap();
+                                ui.horizontal(|ui| {
+                                    ui.label(design::heading(theme, "Virtual group", 16.));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if design::chrome_button(ui, theme, design::Icon::Close, "Close group details", false, true).clicked() {
+                                            active.inspector.minimize();
+                                        }
+                                    });
+                                });
+                                group_name_row(ui, theme, active, index);
+                                ui.label(format!("{} files", active.layout.folders[index].members.len()));
+                            } else {
+                                self.file_details(ui, theme);
+                            }
                         });
 
                 }
@@ -129,6 +143,9 @@ impl Grid {
                     }
                 });
             });
+            if ui.add(design::secondary("Rename selected files…")).clicked() {
+                self.begin_batch_rename(ui.ctx());
+            }
             self.selection_actions(ui, theme);
             return;
         }
@@ -242,7 +259,7 @@ impl Grid {
             }
         });
         if rename {
-            self.ai_rename(id, ui.ctx());
+            self.begin_batch_rename(ui.ctx());
         }
         self.selection_actions(ui, theme);
         ui.add_space(2.);
@@ -269,16 +286,18 @@ impl Grid {
 
     fn selection_actions(&mut self, ui: &mut egui::Ui, theme: Theme) {
         use super::workspace::Action;
-        let Some(active) = &self.active else { return };
-        let Some(card) = active.selected() else { return };
-        let ids = &active.selection;
+        let Some(active) = &mut self.active else { return };
+        let Some(card_id) = active.selected().map(|c| c.id) else { return };
+        let membership = active.layout.folders.iter().position(|g| active.selection.is_subset(&g.members));
         let mut action = None;
         ui.separator();
         ui.label(design::heading(theme, "Groups", 15.));
+        if let Some(index) = membership { group_name_row(ui, theme, active, index); }
+        let ids = &active.selection;
         let groups = &active.layout.folders;
         let count = groups
             .iter()
-            .filter(|g| !g.members.is_empty() && !ids.is_subset(&g.members))
+            .filter(|g| (g.anchor.is_some() || !g.members.is_empty()) && !ids.is_subset(&g.members))
             .count();
         if count > 0 {
             let icon = ui.id().with("group-picker-chevron");
@@ -346,7 +365,7 @@ impl Grid {
         };
         let mut buttons = |ui: &mut egui::Ui| {
             if ui.add_sized([create_width, 34.], design::secondary("Create group")).clicked() {
-                action = Some(Action::Group(card.id));
+                action = Some(Action::Group(card_id));
             }
             if removable
                 && ui.add_sized([remove_width, 34.], design::secondary("Remove from group")).clicked()
@@ -450,6 +469,78 @@ impl Grid {
         } else {
             ctx.data_mut(|data| data.remove::<(String, f64)>(timer));
         }
+    }
+}
+
+fn group_name_row(ui: &mut egui::Ui, theme: Theme, active: &mut Active, index: usize) {
+    let current = active.layout.folders[index].name.clone();
+    let id = ui
+        .id()
+        .with(("group-name", &active.project.id, index, &current));
+    let draft = ui.data(|d| d.get_temp::<String>(id));
+    if let Some(mut name) = draft {
+        ui.label("Group name");
+        let cancel = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let field = design::text_field(ui, theme, &mut name, "Group name");
+        if ui
+            .data_mut(|d| d.remove_temp::<bool>(id.with("focus")))
+            .is_some()
+        {
+            field.request_focus();
+            let mut state = egui::TextEdit::load_state(ui.ctx(), field.id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(name.chars().count()),
+                )));
+            state.store(ui.ctx(), field.id);
+        }
+        let error = active.group_name_error(index, &name);
+        if let Some(message) = error {
+            ui.colored_label(theme.danger, message);
+        }
+        let (save, cancel) = ui
+            .horizontal(|ui| {
+                (
+                    ui.add_enabled(error.is_none(), design::primary(theme, "Save"))
+                        .clicked()
+                        || error.is_none()
+                            && field.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)),
+                    cancel || ui.add(design::secondary("Cancel")).clicked(),
+                )
+            })
+            .inner;
+        if save || cancel {
+            ui.data_mut(|d| d.remove::<String>(id));
+            if save && !cancel {
+                active.set_group_name(index, &name, ui.ctx());
+            }
+        } else {
+            ui.data_mut(|d| d.insert_temp(id, name));
+        }
+    } else {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let rename = ui
+                    .add(design::secondary("Rename"))
+                    .on_hover_text("Rename group");
+                let title = ui.add_sized(
+                    [ui.available_width(), 32.],
+                    egui::Label::new(&current)
+                        .truncate()
+                        .halign(egui::Align::Min)
+                        .sense(egui::Sense::click()),
+                );
+                if rename.clicked() || title.double_clicked() {
+                    ui.data_mut(|d| {
+                        d.insert_temp(id, current);
+                        d.insert_temp(id.with("focus"), true);
+                    });
+                }
+            });
+        });
     }
 }
 

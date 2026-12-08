@@ -9,20 +9,33 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $source = (Resolve-Path -LiteralPath $AiSource).Path
 $packageRoot = Join-Path $repoRoot 'target/grid-package'
-$zipPath = Join-Path $packageRoot 'GRID-Windows-x64.zip'
+$version = ((Select-String -Path (Join-Path $repoRoot 'Cargo.toml') -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
+$zipPath = Join-Path $packageRoot "GRID-$version-Windows-x64.zip"
+if (Test-Path -LiteralPath $zipPath) { throw "Release already exists: $zipPath" }
+$config = Get-Content -LiteralPath (Join-Path $source 'model.json') -Raw | ConvertFrom-Json
 
 $requiredFiles = @(
     'runtime/llama-server.exe'
-    'models/SmolVLM2-500M-Video-Instruct-Q8_0.gguf'
-    'models/mmproj-SmolVLM2-500M-Video-Instruct-Q8_0.gguf'
+    "models/$($config.language)"
+    "models/$($config.projector)"
+    'model.json'
+    'Start GRID.cmd'
+    'Start GRID.ps1'
+    'START HERE.txt'
+    'ui/index.html'
     'licenses/llama.cpp-LICENSE'
-    'licenses/SmolVLM2-LICENSE'
+    $config.license
+    'licenses/fflate-LICENSE'
     'licenses/LICENSE-LLVM-OpenMP'
 )
 foreach ($file in $requiredFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $source $file) -PathType Leaf)) {
         throw "GRID AI is missing $file in $source"
     }
+}
+foreach ($pair in @(@($config.language, $config.language_sha256), @($config.projector, $config.projector_sha256))) {
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $source "models/$($pair[0])")).Hash
+    if ($actual -ne $pair[1]) { throw "Model checksum mismatch: $($pair[0])" }
 }
 $crtFiles = 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
 foreach ($file in $crtFiles) {
@@ -50,13 +63,15 @@ try {
         [void] [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $zip, $exe, 'GRID.exe', 'Fastest'
         )
-        foreach ($folder in 'runtime', 'models', 'licenses') {
-            $level = if ($folder -eq 'models') { 'NoCompression' } else { 'Fastest' }
-            foreach ($file in Get-ChildItem -LiteralPath (Join-Path $source $folder) -File) {
-                [void] [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                    $zip, $file.FullName, "GRID AI/$folder/$($file.Name)", $level
-                )
-            }
+        $assets = @($requiredFiles) + @(
+            Get-ChildItem -LiteralPath (Join-Path $source 'ui') -File -Recurse | ForEach-Object { $_.FullName.Substring($source.Length + 1).Replace('\', '/') }
+            Get-ChildItem -LiteralPath (Join-Path $source 'runtime') -File -Filter '*.dll' | Where-Object { $_.Name -notin $crtFiles } | ForEach-Object { "runtime/$($_.Name)" }
+        )
+        foreach ($asset in ($assets | Sort-Object -Unique)) {
+            $level = if ($asset -like 'models/*') { 'NoCompression' } else { 'Fastest' }
+            [void] [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, (Join-Path $source $asset), "GRID AI/$asset", $level
+            )
         }
         foreach ($file in $crtFiles) {
             $path = Join-Path $VcRuntimeSource $file
@@ -73,11 +88,16 @@ GRID for Windows x64
 Extract the entire ZIP, then double-click GRID.exe. Keep the GRID AI folder
 next to the executable. GRID starts the bundled AI model when you use it.
 
-Right-click a file and choose Rename. Type a name or click the sparkle icon
-inside the field for a fresh AI suggestion.
+Select one or more files and press F2 to review proposed names beside the originals.
+Edit or skip proposals before applying. Use Undo file renames to revert the batch.
 Open Preferences to enable automatic AI renaming during imports.
 
-The bundled model is SmolVLM2-500M Video Instruct, served locally by llama.cpp.
+Right-click empty canvas space to clean up by type or add an empty virtual group.
+Click a group header to rename it in the details panel. File > Rearrange files
+on disk previews the physical folders used when you choose Move files.
+
+The active model and revision are shown in Preferences and recorded in GRID AI/model.json.
+For local chat or browser naming, open GRID AI/Start GRID.cmd.
 See the GRID AI\licenses folder for third-party license notices.
 Microsoft Visual C++ runtime libraries are included for the llama.cpp server.
 '@)
@@ -87,11 +107,7 @@ Microsoft Visual C++ runtime libraries are included for the llama.cpp server.
     } finally {
         $zip.Dispose()
     }
-    if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
-        [System.IO.File]::Replace($partialZip, $zipPath, [NullString]::Value)
-    } else {
-        [System.IO.File]::Move($partialZip, $zipPath)
-    }
+    [System.IO.File]::Move($partialZip, $zipPath)
     Write-Output $zipPath
 } finally {
     if (Test-Path -LiteralPath $partialZip -PathType Leaf) {

@@ -28,7 +28,6 @@ pub struct Theme {
     pub grid_dot: Color32,
     pub wire: Color32,
     pub card_hover: Color32,
-    pub card_label: Color32,
     pub body_size: f32,
     pub button_size: f32,
     pub heading_size: f32,
@@ -45,35 +44,34 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             mode: Mode::Dark,
-            focus: Color32::from_gray(171),
-            background: Color32::from_gray(16),
-            panel: Color32::from_gray(24),
-            card: Color32::from_gray(36),
-            border: Color32::from_gray(51),
-            text: Color32::from_gray(213),
-            muted: Color32::from_gray(160),
-            accent: Color32::from_gray(209),
-            accent_text: Color32::from_gray(21),
+            focus: Color32::WHITE,
+            background: Color32::from_gray(26),
+            panel: Color32::from_gray(33),
+            card: Color32::from_gray(44),
+            border: Color32::from_gray(65),
+            text: Color32::from_gray(242),
+            muted: Color32::from_gray(182),
+            accent: Color32::BLACK,
+            accent_text: Color32::WHITE,
             danger: Color32::from_rgb(255, 175, 169),
-            input: Color32::from_gray(21),
-            hover: Color32::from_gray(40),
-            pressed: Color32::from_gray(57),
-            selection: Color32::from_gray(56),
-            project_selection: Color32::from_gray(44),
-            grid_dot: Color32::from_gray(45),
-            wire: Color32::from_gray(118),
-            card_hover: Color32::from_gray(46),
-            card_label: Color32::from_rgba_unmultiplied(22, 22, 22, 238),
-            body_size: 14.0,
+            input: Color32::from_gray(27),
+            hover: Color32::from_gray(52),
+            pressed: Color32::from_gray(67),
+            selection: Color32::from_gray(76),
+            project_selection: Color32::from_gray(65),
+            grid_dot: Color32::from_gray(61),
+            wire: Color32::from_gray(161),
+            card_hover: Color32::from_gray(52),
+            body_size: 14.5,
             button_size: 13.5,
             heading_size: 21.0,
             gap: 8.0,
             button_radius: 7.0,
             window_radius: 12.0,
             rail_width: 48.0,
-            sidebar_width: 264.0,
-            canvas_radius: 12.0,
-            grid_spacing: 23.0,
+            sidebar_width: 216.0,
+            canvas_radius: 4.0,
+            grid_spacing: 28.0,
         }
     }
 }
@@ -84,28 +82,49 @@ impl Theme {
             Mode::Dark => Self::default(),
             Mode::Light => Self {
                 mode,
-                focus: Color32::from_gray(73),
-                background: Color32::from_gray(246),
+                focus: Color32::from_gray(112),
+                background: Color32::from_gray(247),
                 panel: Color32::from_gray(255),
-                card: Color32::from_gray(241),
-                border: Color32::from_gray(203),
-                text: Color32::from_gray(33),
-                muted: Color32::from_gray(95),
-                accent: Color32::from_gray(59),
-                accent_text: Color32::from_gray(255),
+                card: Color32::from_gray(255),
+                border: Color32::from_gray(220),
+                text: Color32::from_gray(34),
+                muted: Color32::from_gray(97),
+                accent: Color32::BLACK,
+                accent_text: Color32::WHITE,
                 danger: Color32::from_rgb(173, 32, 55),
-                input: Color32::from_gray(249),
-                hover: Color32::from_gray(231),
-                pressed: Color32::from_gray(215),
-                selection: Color32::from_gray(215),
-                project_selection: Color32::from_gray(230),
-                grid_dot: Color32::from_gray(217),
-                wire: Color32::from_gray(106),
-                card_hover: Color32::from_gray(234),
-                card_label: Color32::from_gray(255),
+                input: Color32::from_gray(246),
+                hover: Color32::from_gray(240),
+                pressed: Color32::from_gray(229),
+                selection: Color32::from_gray(233),
+                project_selection: Color32::from_gray(240),
+                grid_dot: Color32::from_gray(212),
+                wire: Color32::from_gray(119),
+                card_hover: Color32::from_gray(251),
                 ..Self::default()
             },
         }
+    }
+
+    pub fn with_accent(mut self, rgb: [u8; 3]) -> Self {
+        fn luminance(color: Color32) -> f32 {
+            let linear = |byte: u8| {
+                let v = f32::from(byte) / 255.;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        }
+        self.accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        let lum = luminance(self.accent);
+        self.accent_text = if (lum + 0.05) / 0.05 > 1.05 / (lum + 0.05) { Color32::BLACK } else { Color32::WHITE };
+        let ink = if self.mode == Mode::Dark { Color32::WHITE } else { Color32::BLACK };
+        let surface = luminance(self.panel);
+        self.focus = if rgb == [0; 3] { ink } else {
+            (0..=20).map(|n| self.accent.lerp_to_gamma(ink, n as f32 / 20.))
+                .find(|c| { let l = luminance(*c); (l.max(surface)+0.05)/(l.min(surface)+0.05) >= 4.5 }).unwrap_or(ink)
+        };
+        self.selection = self.panel.lerp_to_gamma(self.focus, 0.20);
+        self.project_selection = self.panel.lerp_to_gamma(self.focus, 0.14);
+        self
     }
 
     pub fn file_color(self, tint: Color32) -> Color32 {

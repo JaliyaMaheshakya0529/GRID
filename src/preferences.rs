@@ -1,6 +1,7 @@
 use crate::{Grid, design, egui, theme::Mode};
 
 pub(super) struct Preferences {
+    accent_draft: [u8; 3],
     filter: String,
     original_focus: Option<egui::Id>,
     initial: bool,
@@ -151,6 +152,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
 impl Grid {
     pub(super) fn open_preferences(&mut self, ctx: &egui::Context) {
         self.preferences = Some(Preferences {
+            accent_draft: self.settings.accent,
             filter: String::new(),
             original_focus: ctx.memory(|m| m.focused()),
             initial: true,
@@ -164,6 +166,7 @@ impl Grid {
         };
         let theme = self.theme;
         let mut mode = theme.mode;
+        let mut accent = self.settings.accent;
         let mut group_imports = !self.settings.disable_import_groups;
         let mut review_names = self.settings.review_ai_names;
         let mut rename_imports = self.settings.auto_rename_imports;
@@ -227,7 +230,23 @@ impl Grid {
                             });
                             ui.add_space(10.);
                             ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Accent color");
+                                ui.color_edit_button_srgb(&mut state.accent_draft).on_hover_text("Choose an accent color");
+                                if ui.add_enabled(state.accent_draft != accent, design::secondary("Apply color")).clicked() {
+                                    accent = state.accent_draft;
+                                }
+                                if ui.button("Reset to black").clicked() {
+                                    accent = [0; 3];
+                                    state.accent_draft = accent;
+                                }
+                            });
+                            ui.add_space(8.);
+                            ui.separator();
                             ui.label(design::heading(theme, "File naming", 16.));
+                            let model = ctx.data_mut(|d| d.get_temp_mut_or_insert_with(egui::Id::new("local-model-description"), || self.ai_runtime.client().model_label()).clone());
+                            ui.label(model);
+                            ui.colored_label(theme.muted, "Runs on this device when you request a name.");
                             ui.checkbox(&mut review_names, "Review AI names before applying");
                             ui.colored_label(theme.muted, "When off, Rename with AI renames the file as soon as generation finishes.");
                             ui.add_space(10.);
@@ -314,7 +333,8 @@ impl Grid {
             }
             self.preferences = None;
         }
-        if mode != theme.mode {
+        if mode != theme.mode || accent != self.settings.accent {
+            self.settings.accent = accent;
             self.set_appearance(mode, ctx);
         }
         if review_names != self.settings.review_ai_names

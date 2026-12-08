@@ -158,9 +158,9 @@ fn keyboard_reaches_offscreen_files_and_actions() {
     assert!(ctx.memory(|m| m.focused()).is_some());
     assert!(grid.focused_file.is_none());
     press(&mut grid, Key::F2, Modifiers::NONE);
-    assert!(grid.editing_name(second));
+    assert!(grid.rename_batch.is_some());
     press(&mut grid, Key::Escape, Modifiers::NONE);
-    assert!(!grid.editing_name(second));
+    assert!(grid.rename_batch.is_none());
     press(&mut grid, Key::F10, Modifiers::NONE);
     press(&mut grid, Key::Enter, Modifiers::NONE);
     assert!(egui::Popup::is_any_open(&ctx));
@@ -200,6 +200,7 @@ impl Grid {
             .as_ref()
             .is_none_or(|a| a.rename_group.is_none())
             && self.conflicts.lock().unwrap().is_empty()
+            && self.rename_batch.is_none()
             && self.organization.is_none()
             && self.drop_choice.is_none()
             && !self.search
@@ -256,6 +257,7 @@ impl Grid {
             }
             let selected = active.selected;
             let details = !active.inspector.hidden;
+            let multiple = active.selection.len() > 1;
             if let Some(id) = selected.filter(|id| details && self.editing_name(*id))
                 && ctx.input_mut(|i| shortcut(i, Modifiers::NONE, Key::Escape))
             {
@@ -266,7 +268,8 @@ impl Grid {
                 && let Some(id) = self.focused_file.or(selected)
             {
                 if ctx.input_mut(|i| shortcut(i, Modifiers::NONE, Key::F2)) {
-                    self.ai_rename(id, ctx);
+                    if !multiple { self.select_card(id, false, false); }
+                    self.begin_batch_rename(ctx);
                     return;
                 }
                 if ctx.input_mut(|i| shortcut(i, Modifiers::ALT, Key::Enter)) {
